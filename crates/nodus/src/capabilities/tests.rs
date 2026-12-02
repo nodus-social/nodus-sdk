@@ -188,9 +188,9 @@ fn a_nodus_payload_with_every_name_leaves_nothing_unknown() {
         .iter()
         .map(|feature| feature.as_str().to_owned())
         .collect();
-    assert_eq!(names.len(), 74);
+    assert_eq!(names.len(), 76);
     let capabilities = Capabilities::from_published(&names);
-    assert_eq!(capabilities.features.len(), 74);
+    assert_eq!(capabilities.features.len(), 76);
     assert_eq!(capabilities.unknown, Vec::<String>::new());
     assert_eq!(
         capabilities.features,

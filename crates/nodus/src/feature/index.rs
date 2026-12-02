@@ -86,6 +86,8 @@ impl Feature {
             Self::StylePublic => 71,
             Self::Push => 72,
             Self::MediaLibrary => 73,
+            Self::Libraries => 74,
+            Self::LibraryProgress => 75,
         }
     }
 }

@@ -117,6 +117,8 @@ fn every_name_in_the_vocabulary_parses() {
         "style_public",
         "push",
         "media_library",
+        "libraries",
+        "library_progress",
     ];
     assert_eq!(published.len(), Feature::COUNT);
     for name in published {
@@ -205,6 +207,8 @@ fn the_vocabulary_is_exactly_the_named_list() {
         "style_public",
         "push",
         "media_library",
+        "libraries",
+        "library_progress",
     ];
     ours.sort_unstable();
     backend.sort_unstable();

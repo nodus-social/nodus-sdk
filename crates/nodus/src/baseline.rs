@@ -156,6 +156,8 @@ mod tests {
         (Feature::StylePublic, false, false, false),
         (Feature::Push, false, true, true),
         (Feature::MediaLibrary, false, false, false),
+        (Feature::Libraries, false, false, false),
+        (Feature::LibraryProgress, false, false, false),
     ];
 
     #[test]

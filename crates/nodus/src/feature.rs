@@ -169,6 +169,10 @@ pub enum Feature {
     Push,
     /// Media library with usage tracking and safe delete (`/api/v1/media/library` on Nodus).
     MediaLibrary,
+    /// Ordered, publishable reading lists (`/api/v1/libraries` on Nodus).
+    Libraries,
+    /// A reader's place in one library (`/api/v1/libraries/:id/progress` on Nodus).
+    LibraryProgress,
 }
 
 impl Feature {
@@ -176,7 +180,7 @@ impl Feature {
     ///
     /// Stated separately from [`Feature::ALL`] so the two must agree; the assertion
     /// below turns a forgotten row into a compile error rather than a missing bit.
-    pub const COUNT: usize = 74;
+    pub const COUNT: usize = 76;
 
     /// Every capability this build names.
     ///
@@ -257,6 +261,8 @@ impl Feature {
         Self::StylePublic,
         Self::Push,
         Self::MediaLibrary,
+        Self::Libraries,
+        Self::LibraryProgress,
     ];
 }
 

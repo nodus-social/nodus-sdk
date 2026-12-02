@@ -190,5 +190,9 @@ pub(super) const fn decision(feature: Feature) -> [bool; 3] {
         // `404 GET /api/v1/media/library` — the path is absent. This is a nodus-only
         // extension for managing an account's uploaded media.
         Feature::MediaLibrary => [false, false, false],
+        // Neither Mastodon nor Misskey has a library: no ordered collection with a
+        // per-reader position exists, and `404` on both is the probe's whole answer.
+        Feature::Libraries => [false, false, false],
+        Feature::LibraryProgress => [false, false, false],
     }
 }
