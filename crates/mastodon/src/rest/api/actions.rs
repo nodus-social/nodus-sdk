@@ -411,15 +411,18 @@ impl<T: Transport> MediaActions for RestInstance<T> {
 
     async fn update_media(&self, id: &str, description: &str) -> Result<MediaAttachment> {
         let url = self.url_segments(&["api", "v1", "media", id])?;
-        let form = [("description", description.to_owned())];
-        let request = self.put_form(url, &form);
+        // JSON rather than a form: the endpoint reads a `Json<MediaUpdate>` body, which
+        // rejects a form encoding with 415 before the description is ever looked at.
+        let body = serde_json::json!({ "description": description });
+        let request = self.put_body(url, body.to_string().into_bytes());
         self.fetch(request).await
     }
 
     async fn set_media_sensitive(&self, id: &str, sensitive: bool) -> Result<MediaAttachment> {
         let url = self.url_segments(&["api", "v1", "media", id])?;
-        let form = [("sensitive", sensitive.to_string())];
-        let request = self.put_form(url, &form);
+        // Only the one member: an absent `description` leaves the one the server holds.
+        let body = serde_json::json!({ "sensitive": sensitive });
+        let request = self.put_body(url, body.to_string().into_bytes());
         self.fetch(request).await
     }
 
