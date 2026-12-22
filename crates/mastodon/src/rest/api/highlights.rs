@@ -15,8 +15,11 @@ impl<T: Transport> HighlightActions for RestInstance<T> {
 
     async fn feature_tag(&self, name: &str) -> Result<FeaturedTag> {
         let url = self.url("/api/v1/featured_tags")?;
-        self.fetch(self.post_form(url, &[("name", name.trim_start_matches('#').to_owned())]))
-            .await
+        // The endpoint reads a `Json<FeatureTagForm>` body, so the name goes as a JSON
+        // object; a form-encoded name is refused with 415.
+        let body = serde_json::json!({ "name": name.trim_start_matches('#') });
+        let request = self.post_body(url, "application/json", body.to_string().into_bytes());
+        self.fetch(request).await
     }
 
     async fn unfeature_tag(&self, id: &str) -> Result<()> {

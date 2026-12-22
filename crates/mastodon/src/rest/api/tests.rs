@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::actions::{
     AccountActions, AdminActions, Browse, FilterActions, FilterV1Actions, HighlightActions,
-    InstanceMeta, MarkerActions, MigrationActions, ScheduleActions, SessionActions,
+    InstanceMeta, MarkerActions, MediaActions, MigrationActions, ScheduleActions, SessionActions,
     SettingsActions, StatusActions, TagActions,
 };
 use crate::api::InstanceApi;
@@ -249,44 +249,79 @@ fn unit_endpoints_map_non_2xx_statuses_to_errors() {
     ));
 }
 
+/// A JSON body sent with `application/json`.
+fn request_json(request: &RecordedRequest) -> Value {
+    assert_eq!(
+        request.header("content-type"),
+        Some("application/json"),
+        "{} {}",
+        request.method,
+        request.url
+    );
+    serde_json::from_slice(request.body.as_deref().unwrap_or_default()).expect("json body")
+}
+
 #[test]
-fn filter_actions_send_whole_word_per_keyword_not_top_level() {
+fn filter_writes_send_json_with_keywords_and_integer_expires_in() {
     let (instance, requests) = instance_with(vec![
         ok_json(MINIMAL_FILTER_JSON),
         ok_json(MINIMAL_FILTER_JSON),
     ]);
-    let draft = FilterDraft::new("Spoilers")
+    let mut draft = FilterDraft::new("Spoilers")
         .contexts(vec![FilterContext::Home])
         .action(FilterAction::Warn)
         .keywords(vec!["cat".to_owned(), "dog".to_owned()])
         .whole_word(true);
+    draft.expires_in = Some("3600".to_owned());
 
     block_on(instance.create_filter(&draft)).expect("create_filter");
     block_on(instance.update_filter("7", &draft)).expect("update_filter");
 
     let recorded = requests.borrow();
     assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].url, "https://mastodon.example/api/v2/filters");
+    assert_eq!(recorded[1].method, "PUT");
+    assert_eq!(recorded[1].url, "https://mastodon.example/api/v2/filters/7");
+    // The shape `nodus-backend`'s `FilterRequest` deserializes: one object per phrase,
+    // each with its own `whole_word`, and `expires_in` as a number of seconds. Both
+    // servers ignore the other's spelling of the phrase list.
+    let expected = serde_json::json!({
+        "title": "Spoilers",
+        "context": ["home"],
+        "filter_action": "warn",
+        "expires_in": 3600,
+        "keywords": [
+            { "keyword": "cat", "whole_word": true },
+            { "keyword": "dog", "whole_word": true },
+        ],
+        "keywords_attributes": [
+            { "keyword": "cat", "whole_word": true },
+            { "keyword": "dog", "whole_word": true },
+        ],
+    });
     for req in recorded.iter() {
-        let pairs = req.form_pairs();
+        let body = request_json(req);
+        assert_eq!(body, expected);
         assert!(
-            !pairs.iter().any(|(k, _)| k == "whole_word"),
-            "top-level whole_word must not be sent: {pairs:?}"
-        );
-        let keyword_attrs: Vec<(&str, &str)> = pairs
-            .iter()
-            .filter(|(k, _)| k.starts_with("keywords_attributes"))
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(
-            keyword_attrs,
-            vec![
-                ("keywords_attributes[][keyword]", "cat"),
-                ("keywords_attributes[][whole_word]", "true"),
-                ("keywords_attributes[][keyword]", "dog"),
-                ("keywords_attributes[][whole_word]", "true"),
-            ]
+            body.get("whole_word").is_none(),
+            "top-level whole_word must not be sent: {body}"
         );
     }
+}
+
+#[test]
+fn a_filter_expiry_that_is_not_whole_seconds_is_refused_before_sending() {
+    let (instance, requests) = instance_with(vec![ok_json(MINIMAL_FILTER_JSON)]);
+    let mut draft = FilterDraft::new("Spoilers");
+    draft.expires_in = Some("one hour".to_owned());
+
+    let error = block_on(instance.create_filter(&draft)).expect_err("bad expiry");
+    assert!(
+        matches!(error, Error::Decode(ref message) if message.contains("expires_in")),
+        "expected a decode error naming expires_in, got {error:?}"
+    );
+    assert!(requests.borrow().is_empty(), "no request should be sent");
 }
 
 #[test]
@@ -536,7 +571,7 @@ fn markers_read_asks_only_for_the_requested_timelines() {
 }
 
 #[test]
-fn markers_write_names_each_timeline_in_the_form() {
+fn markers_write_names_each_timeline_in_a_json_object() {
     let (instance, requests) = instance_with(vec![ok_json(
         r#"{"home":{"last_read_id":"42","version":4}}"#,
     )]);
@@ -550,13 +585,61 @@ fn markers_write_names_each_timeline_in_the_form() {
     let recorded = requests.borrow();
     assert_eq!(recorded[0].method, "POST");
     assert_eq!(recorded[0].url, "https://mastodon.example/api/v1/markers");
+    // `BTreeMap<String, MarkerInput>` on the server: the version of a marker that did
+    // not name one is left out rather than sent as `null`.
     assert_eq!(
-        recorded[0].form_pairs(),
-        vec![
-            ("home[last_read_id]".to_owned(), "42".to_owned()),
-            ("home[version]".to_owned(), "4".to_owned()),
-            ("notifications[last_read_id]".to_owned(), "9".to_owned()),
-        ]
+        request_json(&recorded[0]),
+        serde_json::json!({
+            "home": { "last_read_id": "42", "version": 4 },
+            "notifications": { "last_read_id": "9" },
+        })
+    );
+}
+
+#[test]
+fn media_writes_send_only_the_member_they_change_as_json() {
+    let media_json = r#"{"id":"9","type":"image","description":"alt","sensitive":true}"#;
+    let (instance, requests) = instance_with(vec![ok_json(media_json), ok_json(media_json)]);
+
+    block_on(instance.update_media("9", "alt")).expect("update_media");
+    block_on(instance.set_media_sensitive("9", true)).expect("set_media_sensitive");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded.len(), 2);
+    for req in recorded.iter() {
+        assert_eq!(req.method, "PUT");
+        assert_eq!(req.url, "https://mastodon.example/api/v1/media/9");
+    }
+    // `MediaUpdate` leaves an absent member as the one the server already holds, so a
+    // description edit must not send `sensitive` and a sensitivity toggle must not send
+    // the description.
+    assert_eq!(
+        request_json(&recorded[0]),
+        serde_json::json!({ "description": "alt" })
+    );
+    assert_eq!(
+        request_json(&recorded[1]),
+        serde_json::json!({ "sensitive": true })
+    );
+}
+
+#[test]
+fn feature_tag_sends_the_bare_name_as_a_json_object() {
+    let (instance, requests) = instance_with(vec![ok_json(
+        r#"{"id":"1","name":"rust","statuses_count":0}"#,
+    )]);
+
+    block_on(instance.feature_tag("#rust")).expect("feature_tag");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(
+        recorded[0].url,
+        "https://mastodon.example/api/v1/featured_tags"
+    );
+    assert_eq!(
+        request_json(&recorded[0]),
+        serde_json::json!({ "name": "rust" })
     );
 }
 
