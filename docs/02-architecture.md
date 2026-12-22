@@ -127,9 +127,11 @@ Details that constrain implementations:
   implementation owns reconnection; the SDK only observes `StreamState`.
 - `Persistence` values cross the port as bytes, so the port does not know every
   cached type and adapters do not know `serde`. Keys are coarse (`CacheKey`:
-  `Timeline { host, which, tag }`, `Statuses { host }`, `Notifications { host }`,
-  `Accounts { host }`, `Emoji { host }`, `Drafts`, `DiscoveryMeta`), so an adapter
-  can evict a whole class without scanning.
+  `Timeline { host, account_id, which, tag }`, `Statuses { host, account_id }`,
+  `Notifications { host, account_id }`, `Accounts { host }`, `Emoji { host }`,
+  `Drafts { host, account_id }`, `DiscoveryMeta`), so an adapter can evict a
+  whole class without scanning. Account-private slots name their account, so two
+  accounts on the same host cannot warm-start from each other's cache.
 - The M0 shell wires every port to a stand-in: `shell_sdk()` returns
   `Sdk<UnavailableBackend, UnavailableBackend, MemoryPersistence, SystemClock>`,
   and `Unavailable` fails every call with `no transport wired yet (M0 shell)` so a
@@ -146,8 +148,8 @@ enum is the complete vocabulary:
 | `DismissItem { item_id }` | hides one item until the next refresh (idempotent) |
 | `ClearFeed` | resets the feed to `Default` |
 | `StreamChanged(StreamState)` | sets the streaming socket state |
-| `SignedIn(Session)` | stores the session |
-| `SignedOut` | clears session, stream, feed and the whole timeline map (one notification each) |
+| `SignedIn(Session)` | stores the session; when `(host, account_id)` changes, bumps the session epoch and clears session-scoped state |
+| `SignedOut` | bumps the session epoch and clears session, capabilities, sync, stream, feed, posts, timelines, statuses, pages and accounts (one notification each field) |
 | `TimelineLoaded { which, tag, page }` | inserts/replaces one page keyed by `(which, tag)` |
 
 The async methods each perform one I/O step and then dispatch the matching
@@ -156,7 +158,11 @@ itself doing the I/O: `sign_in` → `SignedIn`, `sign_out` → `SignedOut` then
 `persistence.clear()`, `load_timeline` → `TimelineLoaded`, `load_feed` →
 `FeedLoaded`, `restore_home_timeline` → `TimelineLoaded` (cache misses and decode
 failures are swallowed; the network request that follows refills it).
-`report_events` and `set_sync` change no state at all — they report outward.
+`report_events` reports outward and changes no state; `set_sync` records consent
+after the server accepts it. Every async loader captures the session epoch before
+awaiting and discards its completion if the account changed meanwhile; `ensure_page`
+also re-checks the held page's cursor after awaiting, so a continuation fetched
+against a replaced cursor cannot clobber a refreshed page.
 
 ## The state tree
 

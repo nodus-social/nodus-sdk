@@ -177,10 +177,12 @@ pub trait Persistence {
 ```
 
 Values cross as `Vec<u8>` so the port does not have to know every cached type and
-the adapters do not have to know `serde`; keys are coarse (`Timeline { host, which,
-tag }`, `Statuses { host }`, `Notifications { host }`, `Accounts { host }`,
-`Emoji { host }`, `Drafts`, `DiscoveryMeta`) so an adapter can evict a whole class
-without scanning. `load` returns `None` for a slot that is absent *or* expired, so
+the adapters do not have to know `serde`; keys are coarse (`Timeline { host,
+account_id, which, tag }`, `Statuses { host, account_id }`, `Notifications { host,
+account_id }`, `Accounts { host }`, `Emoji { host }`, `Drafts { host, account_id }`,
+`DiscoveryMeta`) so an adapter can evict a whole class without scanning. Keys for
+account-private slots include `account_id`, so two accounts on the same host do not
+share cached timelines, statuses, notifications or drafts. `load` returns `None` for a slot that is absent *or* expired, so
 the port may enforce its own age policy without the SDK knowing about it.
 
 A wrong implementation costs a cold start, and that is the whole blast radius. A

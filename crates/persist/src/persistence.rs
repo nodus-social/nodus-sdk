@@ -13,26 +13,36 @@ use crate::error::PersistenceError;
 
 /// A cache slot. Keys are coarse on purpose: one entry per host per kind, so the
 /// adapter can evict a whole class (all statuses on a host) without scanning.
+///
+/// Account-private slots also name the account that owns them: two accounts on
+/// the same host share nothing private, so a warm start cannot restore another
+/// account's timeline or statuses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CacheKey {
-    /// One timeline on one host.
+    /// One timeline on one host, for one account.
     Timeline {
         /// Instance host.
         host: String,
+        /// Account id that owns the cached timeline.
+        account_id: String,
         /// Which timeline.
         which: Timeline,
         /// Hashtag for [`Timeline::Tag`].
         tag: Option<String>,
     },
-    /// Status bodies on one host, as an LRU blob.
+    /// Status bodies on one host, for one account, as an LRU blob.
     Statuses {
         /// Instance host.
         host: String,
+        /// Account id that owns the cached statuses.
+        account_id: String,
     },
-    /// Notifications on one host.
+    /// Notifications on one host, for one account.
     Notifications {
         /// Instance host.
         host: String,
+        /// Account id that owns the cached notifications.
+        account_id: String,
     },
     /// Account summaries on one host.
     Accounts {
@@ -44,8 +54,13 @@ pub enum CacheKey {
         /// Instance host.
         host: String,
     },
-    /// Unsent compose drafts.
-    Drafts,
+    /// Unsent compose drafts, for one account on one host.
+    Drafts {
+        /// Instance host.
+        host: String,
+        /// Account id that owns the drafts.
+        account_id: String,
+    },
     /// The discovery API's `meta` document, so boot can render before it resolves.
     DiscoveryMeta,
 }
@@ -55,17 +70,22 @@ impl CacheKey {
     #[must_use]
     pub fn as_str(&self) -> String {
         match self {
-            Self::Timeline { host, which, tag } => {
-                format!(
-                    "timeline:{host}:{which:?}:{}",
-                    tag.as_deref().unwrap_or("-")
-                )
+            Self::Timeline {
+                host,
+                account_id,
+                which,
+                tag,
+            } => format!(
+                "timeline:{host}:{account_id}:{which:?}:{}",
+                tag.as_deref().unwrap_or("-")
+            ),
+            Self::Statuses { host, account_id } => format!("statuses:{host}:{account_id}"),
+            Self::Notifications { host, account_id } => {
+                format!("notifications:{host}:{account_id}")
             }
-            Self::Statuses { host } => format!("statuses:{host}"),
-            Self::Notifications { host } => format!("notifications:{host}"),
             Self::Accounts { host } => format!("accounts:{host}"),
             Self::Emoji { host } => format!("emoji:{host}"),
-            Self::Drafts => "drafts".to_owned(),
+            Self::Drafts { host, account_id } => format!("drafts:{host}:{account_id}"),
             Self::DiscoveryMeta => "discovery:meta".to_owned(),
         }
     }
@@ -181,11 +201,13 @@ mod tests {
     fn timeline_keys_distinguish_tag_and_untagged() {
         let tagged = CacheKey::Timeline {
             host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
             which: Timeline::Tag,
             tag: Some("rust".to_owned()),
         };
         let untagged = CacheKey::Timeline {
             host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
             which: Timeline::Tag,
             tag: None,
         };
@@ -193,9 +215,49 @@ mod tests {
     }
 
     #[test]
+    fn account_private_keys_distinguish_accounts_on_the_same_host() {
+        let timeline = |account_id: &str| CacheKey::Timeline {
+            host: "example.social".to_owned(),
+            account_id: account_id.to_owned(),
+            which: Timeline::Home,
+            tag: None,
+        };
+        let statuses = |account_id: &str| CacheKey::Statuses {
+            host: "example.social".to_owned(),
+            account_id: account_id.to_owned(),
+        };
+        let notifications = |account_id: &str| CacheKey::Notifications {
+            host: "example.social".to_owned(),
+            account_id: account_id.to_owned(),
+        };
+        let drafts = |host: &str, account_id: &str| CacheKey::Drafts {
+            host: host.to_owned(),
+            account_id: account_id.to_owned(),
+        };
+
+        assert_ne!(timeline("acct-a").as_str(), timeline("acct-b").as_str());
+        assert_ne!(statuses("acct-a").as_str(), statuses("acct-b").as_str());
+        assert_ne!(
+            notifications("acct-a").as_str(),
+            notifications("acct-b").as_str()
+        );
+        assert_ne!(
+            drafts("example.social", "acct-a").as_str(),
+            drafts("example.social", "acct-b").as_str()
+        );
+        assert_ne!(
+            drafts("one.social", "acct-a").as_str(),
+            drafts("two.social", "acct-a").as_str()
+        );
+    }
+
+    #[test]
     fn memory_cache_round_trips_and_clears() {
         let cache = MemoryPersistence::new();
-        let key = CacheKey::Drafts;
+        let key = CacheKey::Drafts {
+            host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
+        };
 
         block_on(async {
             cache

@@ -1,5 +1,7 @@
 //! The SDK itself: one generic state machine over four ports.
 
+use std::cell::Cell;
+
 use web_time::Instant;
 
 use nodus_client_core::StreamEvent;
@@ -76,6 +78,9 @@ pub struct Sdk<I, D, P, C> {
     persistence: P,
     clock: C,
     state: AppState,
+    /// Bumped whenever the signed-in account changes, so async work started
+    /// under one session cannot land after sign-out or an account switch.
+    session_epoch: Cell<u64>,
 }
 
 impl<I, D, P, C> Sdk<I, D, P, C> {
@@ -87,6 +92,7 @@ impl<I, D, P, C> Sdk<I, D, P, C> {
             persistence,
             clock,
             state: AppState::default(),
+            session_epoch: Cell::new(0),
         }
     }
 
@@ -235,6 +241,24 @@ where
         });
     }
 
+    /// Forgets everything scoped to the current account, leaving the session
+    /// handle itself to the caller so an account switch can replace it in the
+    /// same transition.
+    fn clear_session_state(&self) {
+        // Consent and capabilities belong to the session we just forgot.
+        self.state.capabilities.set(Capabilities::mastodon());
+        self.state.sync.set(None);
+        self.state.stream.set(StreamState::Disconnected);
+        self.state.feed.set(FeedState::default());
+        self.state.posts.set(PostFeedState::default());
+        // Replace the maps rather than clearing them in place, so subscribers
+        // see exactly one notification.
+        self.state.timelines.set(std::collections::HashMap::new());
+        self.state.statuses.set(std::collections::HashMap::new());
+        self.state.pages.set(std::collections::HashMap::new());
+        self.state.accounts.set(std::collections::HashMap::new());
+    }
+
     pub fn dispatch(&self, command: Command) {
         match command {
             Command::FeedLoaded(feed) => self.state.feed.update(|state| state.replace(feed)),
@@ -266,24 +290,25 @@ where
                 self.state.stream.set(stream);
             }
             Command::SyncChanged(consent) => self.state.sync.set(Some(consent)),
-            Command::SignedIn(session) => self.state.session.set(Some(session)),
+            Command::SignedIn(session) => {
+                let account_changed = self.state.session.with(|current| {
+                    current.as_ref().is_none_or(|current| {
+                        current.host != session.host || current.account_id != session.account_id
+                    })
+                });
+                if account_changed {
+                    self.session_epoch.set(self.session_epoch.get() + 1);
+                    self.clear_session_state();
+                }
+                self.state.session.set(Some(session));
+            }
             Command::CapabilitiesLoaded(capabilities) => {
                 self.state.capabilities.set(capabilities);
             }
             Command::SignedOut => {
-                // Consent and capabilities belong to the session we just forgot.
-                self.state.capabilities.set(Capabilities::mastodon());
-                self.state.sync.set(None);
+                self.session_epoch.set(self.session_epoch.get() + 1);
+                self.clear_session_state();
                 self.state.session.set(None);
-                self.state.stream.set(StreamState::Disconnected);
-                self.state.feed.set(FeedState::default());
-                self.state.posts.set(PostFeedState::default());
-                // Replace the maps rather than clearing them in place, so subscribers
-                // see exactly one notification.
-                self.state.timelines.set(std::collections::HashMap::new());
-                self.state.statuses.set(std::collections::HashMap::new());
-                self.state.pages.set(std::collections::HashMap::new());
-                self.state.accounts.set(std::collections::HashMap::new());
             }
             Command::ConversationsUpserted { items } => self.merge_conversations(items),
 
@@ -376,6 +401,7 @@ where
         }
 
         let plan = driver.plan(now);
+        let epoch = self.session_epoch.get();
         let mut timeline_ok = false;
         let mut feed_ok = false;
 
@@ -391,6 +417,9 @@ where
             } else {
                 report.failed = true;
             }
+            if self.session_epoch.get() != epoch {
+                return report;
+            }
         }
 
         if plan.refresh_feed {
@@ -400,6 +429,9 @@ where
                 feed_ok = true;
             } else {
                 report.failed = true;
+            }
+            if self.session_epoch.get() != epoch {
+                return report;
             }
         }
 
@@ -471,6 +503,7 @@ where
             |cursor| PageParams::after(cursor, limit),
         );
 
+        let epoch = self.session_epoch.get();
         let page = match &request {
             TimelineRequest::Tag(tag) => self.instance.tag_timeline(tag, params).await,
             TimelineRequest::Account(id) => {
@@ -492,6 +525,9 @@ where
             max_id: page.next_max_id,
             fetched_at: Some(self.clock.now_unix_millis()),
         };
+        if self.session_epoch.get() != epoch {
+            return Ok(timeline_page);
+        }
 
         // One write for the entities, one for the page: a page is ids, and the
         // statuses it names live in exactly one place.
@@ -686,7 +722,12 @@ where
                 return Ok(None);
             }
         }
-        self.load_timeline(request, cursor, limit).await.map(Some)
+        let epoch = self.session_epoch.get();
+        let page = self.load_timeline(request, cursor, limit).await?;
+        if self.session_epoch.get() != epoch {
+            return Ok(None);
+        }
+        Ok(Some(page))
     }
 
     /// Loads one page of the recommendation feed and applies it.
@@ -694,11 +735,15 @@ where
         &self,
         cursor: Option<&str>,
     ) -> Result<AccountFeed, SdkError<I::Error, D::Error>> {
+        let epoch = self.session_epoch.get();
         let feed = self
             .discovery
             .feed(cursor)
             .await
             .map_err(SdkError::Discovery)?;
+        if self.session_epoch.get() != epoch {
+            return Ok(feed);
+        }
         if cursor.is_some() {
             self.dispatch(Command::FeedExtended(feed.clone()));
         } else {
@@ -718,11 +763,15 @@ where
         &self,
         feed_id: &str,
     ) -> Result<AccountFeed, SdkError<I::Error, D::Error>> {
+        let epoch = self.session_epoch.get();
         let feed = self
             .discovery
             .refresh(feed_id)
             .await
             .map_err(SdkError::Discovery)?;
+        if self.session_epoch.get() != epoch {
+            return Ok(feed);
+        }
         self.dispatch(Command::FeedLoaded(feed.clone()));
         Ok(feed)
     }
@@ -736,11 +785,15 @@ where
         &self,
         cursor: Option<&str>,
     ) -> Result<PostFeed, SdkError<I::Error, D::Error>> {
+        let epoch = self.session_epoch.get();
         let feed = self
             .discovery
             .posts(cursor)
             .await
             .map_err(SdkError::Discovery)?;
+        if self.session_epoch.get() != epoch {
+            return Ok(feed);
+        }
         self.dispatch(Command::PostsLoaded {
             feed: feed.clone(),
             append: cursor.is_some(),
@@ -768,10 +821,14 @@ where
         enable: bool,
         telemetry_opt_in: bool,
     ) -> Result<(), SdkError<I::Error, D::Error>> {
+        let epoch = self.session_epoch.get();
         self.discovery
             .set_sync(enable, telemetry_opt_in)
             .await
             .map_err(SdkError::Discovery)?;
+        if self.session_epoch.get() != epoch {
+            return Ok(());
+        }
         self.dispatch(Command::SyncChanged(SyncConsent {
             enabled: enable,
             telemetry_opt_in,
@@ -785,11 +842,15 @@ where
     /// than the state of this tab: another browser (or a revocation) is invisible to
     /// us otherwise.
     pub async fn load_sync_consent(&self) -> Result<SyncConsent, SdkError<I::Error, D::Error>> {
+        let epoch = self.session_epoch.get();
         let me = self.discovery.me().await.map_err(SdkError::Discovery)?;
         let consent = SyncConsent {
             enabled: me.sync_enabled,
             telemetry_opt_in: me.telemetry_opt_in,
         };
+        if self.session_epoch.get() != epoch {
+            return Ok(consent);
+        }
         self.dispatch(Command::SyncChanged(consent));
         Ok(consent)
     }
@@ -802,34 +863,61 @@ where
     /// includes a server that answers with an error, because a plain Mastodon instance
     /// has no `/api/v1/meta` and is still a server this client can read.
     pub async fn load_capabilities(&self) -> Capabilities {
+        let epoch = self.session_epoch.get();
         let capabilities = match self.discovery.meta().await {
             Ok(meta) => Capabilities::from_parts(meta.contract, &meta.features),
             Err(_) => Capabilities::mastodon(),
         };
+        if self.session_epoch.get() != epoch {
+            return capabilities;
+        }
         self.dispatch(Command::CapabilitiesLoaded(capabilities.clone()));
         capabilities
     }
 
-    /// Warm-starts the home timeline from the cache.
+    /// The signed-in account's id, when there is a session.
+    fn session_account_id(&self) -> Option<String> {
+        self.state
+            .session
+            .with(|session| session.as_ref().map(|session| session.account_id.clone()))
+    }
+
+    /// Warm-starts the signed-in account's home timeline from the cache.
     ///
-    /// Failures are swallowed: a cold cache is not an error, and the network
-    /// request that follows will fill it.
+    /// Does nothing while signed out: cached home timelines are account-private,
+    /// so there is no owner to restore them for. Failures are swallowed: a cold
+    /// cache is not an error, and the network request that follows will fill it.
     pub async fn restore_home_timeline(&self, host: &str) {
+        let Some(account_id) = self.session_account_id() else {
+            return;
+        };
+        let epoch = self.session_epoch.get();
         let statuses_key = CacheKey::Statuses {
             host: host.to_owned(),
+            account_id: account_id.clone(),
         };
         if let Ok(Some(bytes)) = self.persistence.load(&statuses_key).await {
+            if self.session_epoch.get() != epoch {
+                return;
+            }
             if let Ok(statuses) = serde_json::from_slice::<Vec<Status>>(&bytes) {
                 self.upsert_entities(statuses, Vec::new());
             }
         }
+        if self.session_epoch.get() != epoch {
+            return;
+        }
 
         let timeline_key = CacheKey::Timeline {
             host: host.to_owned(),
+            account_id,
             which: Timeline::Home,
             tag: None,
         };
         if let Ok(Some(bytes)) = self.persistence.load(&timeline_key).await {
+            if self.session_epoch.get() != epoch {
+                return;
+            }
             if let Ok(page) = serde_json::from_slice::<TimelinePage>(&bytes) {
                 self.dispatch(Command::TimelineLoaded {
                     which: Timeline::Home,
@@ -843,11 +931,16 @@ where
         }
     }
 
-    /// Persists the home timeline, so the next boot renders before the network.
+    /// Persists the signed-in account's home timeline, so the next boot renders
+    /// before the network. Does nothing while signed out.
     pub async fn cache_home_timeline(
         &self,
         host: &str,
     ) -> Result<(), SdkError<I::Error, D::Error>> {
+        let Some(account_id) = self.session_account_id() else {
+            return Ok(());
+        };
+        let epoch = self.session_epoch.get();
         let page = self
             .state
             .timelines
@@ -867,26 +960,36 @@ where
         let page_bytes = serde_json::to_vec(&page).map_err(|error| {
             SdkError::Persistence(crate::error::PersistenceError::Serde(error.to_string()))
         })?;
+        let statuses_key = CacheKey::Statuses {
+            host: host.to_owned(),
+            account_id: account_id.clone(),
+        };
+        let timeline_key = CacheKey::Timeline {
+            host: host.to_owned(),
+            account_id,
+            which: Timeline::Home,
+            tag: None,
+        };
+        if self.session_epoch.get() != epoch {
+            return Ok(());
+        }
         self.persistence
-            .store(
-                &CacheKey::Statuses {
-                    host: host.to_owned(),
-                },
-                statuses_bytes,
-            )
+            .store(&statuses_key, statuses_bytes)
             .await
             .map_err(SdkError::Persistence)?;
+        if self.session_epoch.get() != epoch {
+            let _ = self.persistence.remove(&statuses_key).await;
+            return Ok(());
+        }
         self.persistence
-            .store(
-                &CacheKey::Timeline {
-                    host: host.to_owned(),
-                    which: Timeline::Home,
-                    tag: None,
-                },
-                page_bytes,
-            )
+            .store(&timeline_key, page_bytes)
             .await
-            .map_err(SdkError::Persistence)
+            .map_err(SdkError::Persistence)?;
+        if self.session_epoch.get() != epoch {
+            let _ = self.persistence.remove(&statuses_key).await;
+            let _ = self.persistence.remove(&timeline_key).await;
+        }
+        Ok(())
     }
 }
 
@@ -926,10 +1029,12 @@ where
 
     /// Loads a page unless the one held answers the question.
     ///
-    /// Returns whether the instance was asked. An older page is only *appended* when the
+    /// Returns whether the page was applied. An older page is only *appended* when the
     /// cursor asked for is the cursor the held page ended on: after an offline spell the
     /// instance's ordering may have moved, and appending across the gap would splice two
-    /// ranges together with a hole in the middle.
+    /// ranges together with a hole in the middle. The held cursor is re-checked after the
+    /// request resolves, so a page fetched against a cursor that a newer refresh replaced
+    /// is discarded instead of clobbering the refreshed page.
     pub async fn ensure_page(
         &self,
         kind: PageKind,
@@ -939,10 +1044,6 @@ where
     ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
         let now = self.clock.now_unix_millis();
         let held = self.page(&kind);
-        let continued = match (&held, cursor) {
-            (Some(entry), Some(cursor)) => entry.cursor.as_deref() == Some(cursor),
-            _ => false,
-        };
         if cursor.is_none()
             && held
                 .as_ref()
@@ -955,7 +1056,18 @@ where
             Some(cursor) => PageParams::after(cursor, limit),
             None => PageParams::first(limit),
         };
+        let epoch = self.session_epoch.get();
         let (items, next) = self.fetch_page_items(&kind, params).await?;
+        if self.session_epoch.get() != epoch {
+            return Ok(false);
+        }
+        let continued = match (self.page(&kind), cursor) {
+            (Some(entry), Some(cursor)) => entry.cursor.as_deref() == Some(cursor),
+            _ => false,
+        };
+        if cursor.is_some() && !continued {
+            return Ok(false);
+        }
         self.absorb(&items);
         self.dispatch(Command::PageLoaded {
             kind,

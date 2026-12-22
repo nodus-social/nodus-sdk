@@ -100,6 +100,58 @@ fn block_on<F: core::future::Future>(future: F) -> F::Output {
     }
 }
 
+/// A response slot a test fills to complete an in-flight request.
+type GateSlot<T> = std::rc::Rc<std::cell::RefCell<Option<T>>>;
+
+/// In-order response slots for requests a stub answers one at a time.
+type GateQueue<T> =
+    std::cell::RefCell<std::collections::VecDeque<GateSlot<Result<T, Unavailable>>>>;
+
+fn pending_slot<T>() -> GateSlot<T> {
+    std::rc::Rc::new(std::cell::RefCell::new(None))
+}
+
+/// A request future that stays pending until the test puts an answer in its slot.
+enum Scripted<T> {
+    Ready(Option<T>),
+    Pending(GateSlot<T>),
+}
+
+impl<T: Unpin> core::future::Future for Scripted<T> {
+    type Output = T;
+
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        _context: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<T> {
+        use core::task::Poll;
+        match self.get_mut() {
+            Self::Ready(value) => Poll::Ready(value.take().expect("polled after completion")),
+            Self::Pending(slot) => slot.borrow_mut().take().map_or(Poll::Pending, Poll::Ready),
+        }
+    }
+}
+
+/// Polls an in-flight request once, expecting it to still be waiting on its gate.
+fn poll_pending<F: core::future::Future>(future: core::pin::Pin<&mut F>) {
+    use core::task::{Context, Poll, Waker};
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(
+        matches!(future.poll(&mut context), Poll::Pending),
+        "request must wait on its gate"
+    );
+}
+
+/// Completes an in-flight request once its gate has an answer.
+fn poll_ready<F: core::future::Future>(future: core::pin::Pin<&mut F>) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    let mut context = Context::from_waker(Waker::noop());
+    match future.poll(&mut context) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("request still pending after its gate was filled"),
+    }
+}
+
 #[test]
 fn the_server_is_what_answers_whether_sync_is_on() {
     let sdk = sdk_with(SyncConsent {
@@ -137,7 +189,8 @@ fn signing_out_forgets_the_consent() {
 /// Serves prepared pages of statuses, and counts how many times it was asked.
 struct Pages {
     calls: core::cell::Cell<usize>,
-    pages: Vec<Vec<Status>>,
+    scripted: Vec<Vec<Status>>,
+    timeline_gates: GateQueue<Page<Status>>,
 }
 
 /// A status with only the fields the timeline logic reads.
@@ -160,10 +213,11 @@ impl Pages {
     fn of(pages: Vec<Vec<&str>>) -> Self {
         Self {
             calls: core::cell::Cell::new(0),
-            pages: pages
+            scripted: pages
                 .into_iter()
                 .map(|ids| ids.into_iter().map(status).collect())
                 .collect(),
+            timeline_gates: std::cell::RefCell::new(std::collections::VecDeque::new()),
         }
     }
 }
@@ -190,11 +244,15 @@ impl InstanceApi for Pages {
         _kind: StreamKind,
         _params: PageParams,
     ) -> impl core::future::Future<Output = Result<Page<Status>, Self::Error>> {
+        let gate = self.timeline_gates.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
         let index = self.calls.get();
         self.calls.set(index + 1);
-        let items = self.pages.get(index).cloned().unwrap_or_default();
+        let items = self.scripted.get(index).cloned().unwrap_or_default();
         let next = items.last().map(|status| status.id.clone());
-        core::future::ready(Ok(Page::new(items).with_next(next)))
+        Scripted::Ready(Some(Ok(Page::new(items).with_next(next))))
     }
 
     fn tag_timeline(
@@ -680,6 +738,7 @@ struct RichInstance {
     list_statuses: Vec<Status>,
     favourites_statuses: Vec<Status>,
     notifications: Vec<Notification>,
+    notification_gates: GateQueue<Page<Notification>>,
     conversations: Vec<nodus_client_core::model::Conversation>,
     search_results: nodus_client_core::model::SearchResults,
 }
@@ -692,6 +751,7 @@ impl Default for RichInstance {
             list_statuses: Vec::new(),
             favourites_statuses: Vec::new(),
             notifications: Vec::new(),
+            notification_gates: std::cell::RefCell::new(std::collections::VecDeque::new()),
             conversations: Vec::new(),
             search_results: nodus_client_core::model::SearchResults::default(),
         }
@@ -769,7 +829,11 @@ impl InstanceApi for RichInstance {
         &self,
         _params: PageParams,
     ) -> impl core::future::Future<Output = Result<Page<Notification>, Self::Error>> {
-        core::future::ready(Ok(Page::new(self.notifications.clone())))
+        let gate = self.notification_gates.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Ok(Page::new(self.notifications.clone()))))
     }
 
     fn account(
@@ -1679,6 +1743,7 @@ fn restore_home_timeline_restores_statuses_so_reload_within_ttl_is_not_blank() {
         cache.clone(),
         FixedClock::at(1_000),
     );
+    first_sdk.adopt_session(signed_in_session());
     block_on(first_sdk.load_timeline(TimelineRequest::Home, None, 20)).expect("initial load");
     block_on(first_sdk.cache_home_timeline("remote.test")).expect("cache home timeline");
 
@@ -1690,6 +1755,7 @@ fn restore_home_timeline_restores_statuses_so_reload_within_ttl_is_not_blank() {
         cache,
         FixedClock::at(5_000),
     );
+    second_sdk.adopt_session(signed_in_session());
     block_on(second_sdk.restore_home_timeline("remote.test"));
 
     let (restored, _) = second_sdk.read_timeline(&TimelineRequest::Home);
@@ -1724,6 +1790,7 @@ fn ensure_timeline_refetches_when_page_is_fresh_but_statuses_are_missing() {
     block_on(cache.store(
         &CacheKey::Timeline {
             host: "remote.test".to_owned(),
+            account_id: "self-1".to_owned(),
             which: Timeline::Home,
             tag: None,
         },
@@ -1737,6 +1804,7 @@ fn ensure_timeline_refetches_when_page_is_fresh_but_statuses_are_missing() {
         cache,
         FixedClock::at(5_000),
     );
+    sdk.adopt_session(signed_in_session());
     block_on(sdk.restore_home_timeline("remote.test"));
 
     let ensured = block_on(sdk.ensure_timeline(TimelineRequest::Home, None, 20, 60_000))
@@ -1852,4 +1920,628 @@ fn drive_and_next_wake_respect_exponential_retry_backoff_on_outage() {
     let t4_plus_4 = t4 + Duration::from_secs(4);
     assert_eq!(driver.next_wake(t4_plus_4), Some(Duration::from_secs(4)));
     assert!(block_on(sdk.drive(&mut driver, t4_plus_4)).is_empty());
+}
+
+/// Discovery stub whose individual requests can stay in flight until the test
+/// answers them, so stale completions can be exercised deterministically.
+#[derive(Default)]
+struct GatedDiscovery {
+    feed: GateQueue<AccountFeed>,
+    refresh: GateQueue<AccountFeed>,
+    posts: GateQueue<PostFeed>,
+    me: GateQueue<MeResponse>,
+    meta: GateQueue<Meta>,
+    set_sync: GateQueue<()>,
+}
+
+impl Discovery for GatedDiscovery {
+    type Error = Unavailable;
+
+    fn meta(&self) -> impl core::future::Future<Output = Result<Meta, Self::Error>> {
+        let gate = self.meta.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+
+    fn feed(
+        &self,
+        _cursor: Option<&str>,
+    ) -> impl core::future::Future<Output = Result<AccountFeed, Self::Error>> {
+        let gate = self.feed.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+
+    fn refresh(
+        &self,
+        _feed_id: &str,
+    ) -> impl core::future::Future<Output = Result<AccountFeed, Self::Error>> {
+        let gate = self.refresh.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+
+    fn posts(
+        &self,
+        _cursor: Option<&str>,
+    ) -> impl core::future::Future<Output = Result<PostFeed, Self::Error>> {
+        let gate = self.posts.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+
+    fn send_events(
+        &self,
+        _batch: &EventBatch,
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+
+    fn me(&self) -> impl core::future::Future<Output = Result<MeResponse, Self::Error>> {
+        let gate = self.me.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+
+    fn set_sync(
+        &self,
+        _enable: bool,
+        _telemetry_opt_in: bool,
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
+        let gate = self.set_sync.borrow_mut().pop_front();
+        if let Some(slot) = gate {
+            return Scripted::Pending(slot);
+        }
+        Scripted::Ready(Some(Err(Unavailable)))
+    }
+}
+
+fn session_on(host: &str, account_id: &str) -> nodus_state::Session {
+    nodus_state::Session {
+        host: host.to_owned(),
+        account_id: account_id.to_owned(),
+        acct: format!("{account_id}@{host}"),
+        scopes: vec!["read".to_owned()],
+    }
+}
+
+fn note(id: &str) -> Notification {
+    Notification {
+        id: id.to_owned(),
+        kind: nodus_client_core::model::NotificationKind::Mention,
+        created_at: "2026-11-07T00:00:00.000Z".to_owned(),
+        account: account("note-actor"),
+        status: None,
+    }
+}
+
+fn met_response(sync_enabled: bool, telemetry_opt_in: bool) -> MeResponse {
+    MeResponse {
+        acct: "someone@remote.test".to_owned(),
+        instance_host: "remote.test".to_owned(),
+        sync_enabled,
+        telemetry_opt_in,
+        contract: nodus_shared::CONTRACT_VERSION.to_owned(),
+    }
+}
+
+#[test]
+fn signing_in_as_another_account_clears_previous_account_state() {
+    use nodus_protocol::Capabilities;
+    use nodus_state::page::{PageItems, PageKind};
+    use nodus_state::{StreamState, Timeline};
+
+    let sdk = sdk_with(SyncConsent::default());
+    sdk.dispatch(Command::SignedIn(session_on("remote.test", "acct-a")));
+    sdk.dispatch(Command::SyncChanged(SyncConsent {
+        enabled: true,
+        telemetry_opt_in: true,
+    }));
+    sdk.dispatch(Command::CapabilitiesLoaded(Capabilities::from_parts(
+        "0.2.0",
+        &["batch".to_owned(), "events".to_owned()],
+    )));
+    sdk.dispatch(Command::StreamChanged(StreamState::Connected));
+
+    let (dm_status, conversation) = sample_dm_conversation();
+    sdk.dispatch(Command::AccountsUpserted {
+        accounts: vec![dm_status.account.clone()],
+    });
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![dm_status],
+    });
+    sdk.adopt_items(
+        PageKind::Conversations,
+        PageItems::Conversations(vec![conversation]),
+        Some("conv-cursor".to_owned()),
+    );
+    sdk.adopt_page(
+        Timeline::Home,
+        None,
+        vec![status("home-1")],
+        Some("home-cursor".to_owned()),
+    );
+    let (account_feed, post_feed) = sample_feeds();
+    sdk.dispatch(Command::FeedLoaded(account_feed));
+    sdk.dispatch(Command::PostsLoaded {
+        feed: post_feed,
+        append: false,
+    });
+
+    // Switch accounts on the same host without an intermediate sign-out.
+    sdk.dispatch(Command::SignedIn(session_on("remote.test", "acct-b")));
+
+    let state = sdk.state();
+    assert_eq!(
+        state.session.get().map(|session| session.account_id),
+        Some("acct-b".to_owned())
+    );
+    assert_eq!(state.capabilities.get(), Capabilities::mastodon());
+    assert!(state.sync.get().is_none());
+    assert_eq!(state.stream.get(), StreamState::Disconnected);
+    assert_eq!(state.feed.get().items, Vec::new());
+    assert_eq!(state.posts.get().items, Vec::new());
+    assert!(state.timelines.with(std::collections::HashMap::is_empty));
+    assert!(state.statuses.with(std::collections::HashMap::is_empty));
+    assert!(state.pages.with(std::collections::HashMap::is_empty));
+    assert!(state.accounts.with(std::collections::HashMap::is_empty));
+    assert!(sdk.read_status("dm-1").is_none());
+    assert!(sdk.read_account("acct-dm").is_none());
+}
+
+#[test]
+fn re_adopting_the_same_account_keeps_session_state() {
+    use nodus_state::Timeline;
+
+    let sdk = sdk_with(SyncConsent::default());
+    sdk.dispatch(Command::SignedIn(session_on("remote.test", "acct-a")));
+    sdk.adopt_page(
+        Timeline::Home,
+        None,
+        vec![status("home-1")],
+        Some("home-cursor".to_owned()),
+    );
+
+    sdk.dispatch(Command::SignedIn(nodus_state::Session {
+        host: "remote.test".to_owned(),
+        account_id: "acct-a".to_owned(),
+        acct: "acct-a@remote.test".to_owned(),
+        scopes: vec!["read".to_owned(), "write".to_owned()],
+    }));
+
+    let (statuses, cursor) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["home-1"],
+        "a fresh token for the same account must not clear the held timeline"
+    );
+    assert_eq!(cursor.as_deref(), Some("home-cursor"));
+}
+
+#[test]
+fn restore_home_timeline_does_not_restore_another_accounts_cache_on_the_same_host() {
+    let cache = SharedCache(std::rc::Rc::new(MemoryPersistence::new()));
+
+    let first_sdk = Sdk::new(
+        Pages::of(vec![vec!["1", "2"]]),
+        Consented(SyncConsent::default()),
+        cache.clone(),
+        FixedClock::at(1_000),
+    );
+    first_sdk.adopt_session(session_on("remote.test", "acct-a"));
+    block_on(first_sdk.load_timeline(TimelineRequest::Home, None, 20)).expect("initial load");
+    block_on(first_sdk.cache_home_timeline("remote.test")).expect("cache home timeline");
+
+    let second_sdk = Sdk::new(
+        Pages::of(vec![vec!["9"]]),
+        Consented(SyncConsent::default()),
+        cache.clone(),
+        FixedClock::at(5_000),
+    );
+    second_sdk.adopt_session(session_on("remote.test", "acct-b"));
+    block_on(second_sdk.restore_home_timeline("remote.test"));
+
+    let (restored_for_b, _) = second_sdk.read_timeline(&TimelineRequest::Home);
+    assert!(
+        restored_for_b.is_empty(),
+        "account B on the same host must not warm-start from account A's private timeline"
+    );
+    assert!(second_sdk.read_status("1").is_none());
+    assert!(second_sdk.read_status("2").is_none());
+
+    let third_sdk = Sdk::new(
+        Pages::of(Vec::new()),
+        Consented(SyncConsent::default()),
+        cache,
+        FixedClock::at(5_000),
+    );
+    third_sdk.adopt_session(session_on("remote.test", "acct-a"));
+    block_on(third_sdk.restore_home_timeline("remote.test"));
+    let (restored_for_a, _) = third_sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        restored_for_a
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1", "2"],
+        "account A still restores its own cache"
+    );
+}
+
+#[test]
+fn sign_out_mid_timeline_fetch_discards_the_response() {
+    let mut instance = Pages::of(Vec::new());
+    let slot: GateSlot<Result<Page<Status>, Unavailable>> = pending_slot();
+    instance.timeline_gates.get_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        instance,
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.load_timeline(TimelineRequest::Home, None, 20));
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    *slot.borrow_mut() = Some(Ok(
+        Page::new(vec![status("private")]).with_next(Some("2".to_owned()))
+    ));
+    let fetched = poll_ready(loading.as_mut()).expect("request itself succeeded");
+    assert_eq!(fetched.status_ids, vec!["private".to_owned()]);
+
+    let state = sdk.state();
+    assert!(state.session.get().is_none());
+    assert!(state.timelines.with(std::collections::HashMap::is_empty));
+    assert!(state.statuses.with(std::collections::HashMap::is_empty));
+    assert!(state.accounts.with(std::collections::HashMap::is_empty));
+    assert_eq!(sdk.read_timeline(&TimelineRequest::Home).0, Vec::new());
+}
+
+#[test]
+fn account_switch_mid_timeline_fetch_discards_previous_account_response() {
+    let mut instance = Pages::of(Vec::new());
+    let slot: GateSlot<Result<Page<Status>, Unavailable>> = pending_slot();
+    instance.timeline_gates.get_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        instance,
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.load_timeline(TimelineRequest::Home, None, 20));
+    poll_pending(loading.as_mut());
+    sdk.dispatch(Command::SignedIn(session_on("remote.test", "acct-b")));
+    *slot.borrow_mut() = Some(Ok(
+        Page::new(vec![status("account-a-private")]).with_next(None)
+    ));
+    poll_ready(loading.as_mut()).expect("request itself succeeded");
+
+    let state = sdk.state();
+    assert_eq!(
+        state.session.get().map(|session| session.account_id),
+        Some("acct-b".to_owned())
+    );
+    assert!(state.timelines.with(std::collections::HashMap::is_empty));
+    assert!(state.statuses.with(std::collections::HashMap::is_empty));
+    assert!(state.accounts.with(std::collections::HashMap::is_empty));
+}
+
+#[test]
+fn sign_out_mid_page_fetch_discards_the_page() {
+    use nodus_state::page::PageKind;
+
+    let mut instance = RichInstance::default();
+    let slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(slot.clone());
+    let sdk = Sdk::new(
+        instance,
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 20, 60_000));
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    *slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("private-note")]).with_next(Some("n2".to_owned()))
+    ));
+    let applied = poll_ready(loading.as_mut()).expect("request itself succeeded");
+    assert!(!applied, "a page completed after sign-out is not applied");
+
+    assert!(sdk.page(&PageKind::Notifications).is_none());
+    assert!(
+        sdk.state()
+            .accounts
+            .with(std::collections::HashMap::is_empty)
+    );
+    assert!(sdk.state().pages.with(std::collections::HashMap::is_empty));
+}
+
+#[test]
+fn stale_page_two_continuation_does_not_clobber_refreshed_page_one() {
+    use nodus_state::page::{PageItems, PageKind};
+
+    let mut instance = RichInstance::default();
+    let page_two_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let refresh_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    // Requests pop gates in call order: page two asks first, then the refresh.
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(page_two_slot.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(refresh_slot.clone());
+    let sdk = Sdk::new(
+        instance,
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+    sdk.adopt_items(
+        PageKind::Notifications,
+        PageItems::Notifications(vec![note("first")]),
+        Some("cursor-1".to_owned()),
+    );
+
+    let mut page_two =
+        core::pin::pin!(sdk.ensure_page(PageKind::Notifications, Some("cursor-1"), 20, 0));
+    poll_pending(page_two.as_mut());
+    let mut refresh = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 20, 0));
+    poll_pending(refresh.as_mut());
+
+    *refresh_slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("new-1")]).with_next(Some("cursor-new".to_owned()))
+    ));
+    assert!(
+        poll_ready(refresh.as_mut()).expect("refresh resolves"),
+        "the refresh applies"
+    );
+
+    *page_two_slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("old-2")]).with_next(Some("cursor-2".to_owned()))
+    ));
+    let applied = poll_ready(page_two.as_mut()).expect("continuation resolves");
+    assert!(
+        !applied,
+        "a continuation fetched against a replaced cursor is discarded"
+    );
+
+    let held = sdk.page(&PageKind::Notifications).expect("held page");
+    assert_eq!(
+        held.cursor.as_deref(),
+        Some("cursor-new"),
+        "cursor must stay on the refreshed page"
+    );
+    match held.items {
+        PageItems::Notifications(items) => {
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["new-1"],
+                "stale page two must not be appended to or replace the refresh"
+            );
+        }
+        other => panic!("expected notifications, got {other:?}"),
+    }
+}
+
+#[test]
+fn page_continuation_still_appends_when_its_cursor_is_current() {
+    use nodus_state::page::{PageItems, PageKind};
+
+    let mut instance = RichInstance::default();
+    let slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(slot.clone());
+    let sdk = Sdk::new(
+        instance,
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+    sdk.adopt_items(
+        PageKind::Notifications,
+        PageItems::Notifications(vec![note("first")]),
+        Some("cursor-1".to_owned()),
+    );
+
+    let mut page_two =
+        core::pin::pin!(sdk.ensure_page(PageKind::Notifications, Some("cursor-1"), 20, 0));
+    poll_pending(page_two.as_mut());
+    *slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("second")]).with_next(Some("cursor-2".to_owned()))
+    ));
+    assert!(poll_ready(page_two.as_mut()).expect("continuation resolves"));
+
+    let held = sdk.page(&PageKind::Notifications).expect("held page");
+    assert_eq!(held.cursor.as_deref(), Some("cursor-2"));
+    match held.items {
+        PageItems::Notifications(items) => assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        ),
+        other => panic!("expected notifications, got {other:?}"),
+    }
+}
+
+#[test]
+fn sign_out_mid_feed_load_discards_the_feed() {
+    let discovery = GatedDiscovery::default();
+    let slot: GateSlot<Result<AccountFeed, Unavailable>> = pending_slot();
+    discovery.feed.borrow_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        discovery,
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.load_feed(None));
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    let (account_feed, _) = sample_feeds();
+    *slot.borrow_mut() = Some(Ok(account_feed));
+    poll_ready(loading.as_mut()).expect("request itself succeeded");
+
+    assert_eq!(sdk.state().feed.get().items, Vec::new());
+    assert!(sdk.state().feed.get().feed_id.is_none());
+}
+
+#[test]
+fn sign_out_mid_feed_refresh_discards_the_feed() {
+    let discovery = GatedDiscovery::default();
+    let slot: GateSlot<Result<AccountFeed, Unavailable>> = pending_slot();
+    discovery.refresh.borrow_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        discovery,
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.refresh_feed("af-old"));
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    let (account_feed, _) = sample_feeds();
+    *slot.borrow_mut() = Some(Ok(account_feed));
+    poll_ready(loading.as_mut()).expect("request itself succeeded");
+
+    assert_eq!(sdk.state().feed.get().items, Vec::new());
+    assert!(sdk.state().feed.get().feed_id.is_none());
+}
+
+#[test]
+fn sign_out_mid_posts_load_discards_the_posts() {
+    let discovery = GatedDiscovery::default();
+    let slot: GateSlot<Result<PostFeed, Unavailable>> = pending_slot();
+    discovery.posts.borrow_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        discovery,
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.load_posts(None));
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    let (_, post_feed) = sample_feeds();
+    *slot.borrow_mut() = Some(Ok(post_feed));
+    poll_ready(loading.as_mut()).expect("request itself succeeded");
+
+    assert_eq!(sdk.state().posts.get().items, Vec::new());
+    assert!(sdk.state().posts.get().feed_id.is_none());
+}
+
+#[test]
+fn sign_out_mid_sync_consent_load_discards_the_consent() {
+    let discovery = GatedDiscovery::default();
+    let slot: GateSlot<Result<MeResponse, Unavailable>> = pending_slot();
+    discovery.me.borrow_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        discovery,
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.load_sync_consent());
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    *slot.borrow_mut() = Some(Ok(met_response(true, true)));
+    poll_ready(loading.as_mut()).expect("request itself succeeded");
+
+    assert_eq!(sdk.state().sync.get(), None);
+}
+
+#[test]
+fn sign_out_mid_capabilities_load_discards_capabilities() {
+    let discovery = GatedDiscovery::default();
+    let slot: GateSlot<Result<Meta, Unavailable>> = pending_slot();
+    discovery.meta.borrow_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        discovery,
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.load_capabilities());
+    poll_pending(loading.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    *slot.borrow_mut() = Some(Ok(Meta {
+        api: "v1".to_owned(),
+        contract: nodus_shared::CONTRACT_VERSION.to_owned(),
+        min_contract: nodus_shared::CONTRACT_VERSION.to_owned(),
+        features: vec!["batch".to_owned()],
+    }));
+    let capabilities = poll_ready(loading.as_mut());
+    assert!(
+        capabilities.knows_extensions(),
+        "the returned answer is the server's, not stale state"
+    );
+    assert_eq!(
+        sdk.state().capabilities.get(),
+        nodus_protocol::Capabilities::mastodon(),
+        "signed-out capabilities stay the default"
+    );
+}
+
+#[test]
+fn sign_out_mid_sync_toggle_discards_the_consent() {
+    let discovery = GatedDiscovery::default();
+    let slot: GateSlot<Result<(), Unavailable>> = pending_slot();
+    discovery.set_sync.borrow_mut().push_back(slot.clone());
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        discovery,
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut toggling = core::pin::pin!(sdk.set_sync(true, true));
+    poll_pending(toggling.as_mut());
+    block_on(sdk.sign_out()).expect("sign out succeeds");
+    *slot.borrow_mut() = Some(Ok(()));
+    poll_ready(toggling.as_mut()).expect("request itself succeeded");
+
+    assert_eq!(sdk.state().sync.get(), None);
 }
