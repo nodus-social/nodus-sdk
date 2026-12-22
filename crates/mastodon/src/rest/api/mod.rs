@@ -308,6 +308,7 @@ mod url_tests {
             core::future::ready(Ok(HttpResponse {
                 status: 200,
                 retry_after_s: None,
+                link: None,
                 body: b"[]".to_vec(),
             }))
         }

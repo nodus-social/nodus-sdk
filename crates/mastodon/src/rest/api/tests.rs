@@ -75,6 +75,7 @@ impl Transport for MockTransport {
             .unwrap_or(HttpResponse {
                 status: 200,
                 retry_after_s: None,
+                link: None,
                 body: b"{}".to_vec(),
             });
         core::future::ready(Ok(response))
@@ -100,6 +101,7 @@ fn ok_json(json: &str) -> HttpResponse {
     HttpResponse {
         status: 200,
         retry_after_s: None,
+        link: None,
         body: json.as_bytes().to_vec(),
     }
 }
@@ -108,6 +110,7 @@ fn ok_empty(status: u16) -> HttpResponse {
     HttpResponse {
         status,
         retry_after_s: None,
+        link: None,
         body: Vec::new(),
     }
 }
@@ -218,16 +221,19 @@ fn unit_endpoints_map_non_2xx_statuses_to_errors() {
         HttpResponse {
             status: 401,
             retry_after_s: None,
+            link: None,
             body: Vec::new(),
         },
         HttpResponse {
             status: 429,
             retry_after_s: Some(60),
+            link: None,
             body: Vec::new(),
         },
         HttpResponse {
             status: 422,
             retry_after_s: None,
+            link: None,
             body: br#"{"error":"invalid"}"#.to_vec(),
         },
     ]);
@@ -778,6 +784,7 @@ fn parity_endpoints_map_a_rejected_write_to_the_server_message() {
     let rejected = || HttpResponse {
         status: 422,
         retry_after_s: None,
+        link: None,
         body: br#"{"error":"invalid"}"#.to_vec(),
     };
     let (instance, _) = instance_with(vec![
@@ -875,6 +882,7 @@ fn update_preferences_maps_a_refused_key_to_a_typed_error() {
     let (instance, _) = instance_with(vec![HttpResponse {
         status: 422,
         retry_after_s: None,
+        link: None,
         body,
     }]);
     let patch = PreferencesPatch {
@@ -897,6 +905,7 @@ fn update_preferences_maps_a_refused_value_to_key_and_allowed_values() {
     let (instance, _) = instance_with(vec![HttpResponse {
         status: 422,
         retry_after_s: None,
+        link: None,
         body,
     }]);
     let patch = PreferencesPatch {
@@ -1006,6 +1015,7 @@ fn move_refusals_arrive_as_printable_migration_errors() {
         let (instance, _) = instance_with(vec![HttpResponse {
             status: 422,
             retry_after_s: None,
+            link: None,
             body: body.into_bytes(),
         }]);
 

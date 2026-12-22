@@ -59,6 +59,8 @@ pub struct HttpResponse {
     pub status: u16,
     /// `Retry-After`, when the server sent one.
     pub retry_after_s: Option<u32>,
+    /// `Link`, when the server sent one.
+    pub link: Option<String>,
     /// Body bytes.
     pub body: Vec<u8>,
 }

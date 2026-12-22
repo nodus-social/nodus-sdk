@@ -54,6 +54,7 @@ impl Transport for MockTransport {
             .unwrap_or(HttpResponse {
                 status: 200,
                 retry_after_s: None,
+                link: None,
                 body: b"{}".to_vec(),
             });
         core::future::ready(Ok(response))
@@ -79,6 +80,7 @@ fn ok_json(json: &Value) -> HttpResponse {
     HttpResponse {
         status: 200,
         retry_after_s: None,
+        link: None,
         body: json.to_string().into_bytes(),
     }
 }

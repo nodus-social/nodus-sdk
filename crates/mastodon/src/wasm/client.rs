@@ -110,6 +110,7 @@ impl Transport for GlooTransport {
             .headers()
             .get("retry-after")
             .and_then(|value| value.parse::<u32>().ok());
+        let link = response.headers().get("link");
         let body = response
             .binary()
             .await
@@ -117,6 +118,7 @@ impl Transport for GlooTransport {
         Ok(HttpResponse {
             status,
             retry_after_s,
+            link,
             body,
         })
     }

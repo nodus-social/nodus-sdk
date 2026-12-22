@@ -314,25 +314,38 @@ impl<T: Transport> RestInstance<T> {
         Ok(response.body)
     }
 
-    /// Fetches a page, deriving the older-cursor from the last item's id.
+    /// Fetches a page, preferring the server's `Link: rel="next"` cursor.
     ///
-    /// Mastodon has no `next` link on these endpoints; the cursor is the id of the
-    /// last item *only* when the page came back full. Using a short page's last id
-    /// would silently stop the crawl, so the length is what decides.
+    /// Join-table endpoints such as favourites and followers carry a cursor in the
+    /// `Link` header whose id space differs from the items' ids, and a capped or
+    /// filtered page can be shorter than the requested limit yet still have a next
+    /// page. When the server sends a `Link` header, its `rel="next"` `max_id` is
+    /// therefore the cursor, and a header without one ends the crawl.
+    ///
+    /// Only when no `Link` header is present do we keep the older rule: the last
+    /// item's id is the cursor when the page came back full, and a short page has
+    /// no next cursor.
     pub async fn fetch_page<R: HasId + DeserializeOwned>(
         &self,
         request: HttpRequest,
         params: &PageParams,
     ) -> Result<Page<R>> {
-        let items: Vec<R> = self.fetch(request).await?;
-        let full = params
-            .limit
-            .is_none_or(|limit| items.len() >= usize::from(limit));
-        let next = if full {
-            items.last().map(|item| item.id().to_owned())
-        } else {
-            None
-        };
+        let base = request.url.clone();
+        let response = self.transport.send(request).await?;
+        let items: Vec<R> = decode(&response)?;
+        let next = response.link.as_deref().map_or_else(
+            || {
+                let full = params
+                    .limit
+                    .is_none_or(|limit| items.len() >= usize::from(limit));
+                if full {
+                    items.last().map(|item| item.id().to_owned())
+                } else {
+                    None
+                }
+            },
+            |link| next_max_id_from_link(link, &base),
+        );
         Ok(Page::new(items).with_next(next))
     }
 }
@@ -476,6 +489,81 @@ fn apply_page_params(url: &mut Url, params: &PageParams) {
     }
 }
 
+/// The `max_id` cursor of a `Link` header's `rel="next"` entry, if any.
+///
+/// A target may be absolute or relative to the request URL. A header without a
+/// `rel="next"` entry is a final page, not a reason to fall back to the last item.
+fn next_max_id_from_link(header: &str, base: &Url) -> Option<String> {
+    for (target, params) in link_entries(header) {
+        if !rel_contains_next(params) {
+            continue;
+        }
+        let Ok(url) = base.join(target) else {
+            continue;
+        };
+        if let Some(max_id) = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "max_id").then(|| value.into_owned()))
+        {
+            return Some(max_id);
+        }
+    }
+    None
+}
+
+/// Splits a `Link` header into its `<target>` and parameter text pairs.
+///
+/// Commas inside an angle-bracketed target or a quoted parameter belong to the
+/// entry, not to the next one.
+fn link_entries(header: &str) -> Vec<(&str, &str)> {
+    let mut entries = Vec::new();
+    let mut rest = header;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let target = &rest[..close];
+        rest = &rest[close + 1..];
+        let end = link_params_end(rest);
+        entries.push((target, &rest[..end]));
+        rest = if end < rest.len() {
+            &rest[end + 1..]
+        } else {
+            ""
+        };
+    }
+    entries
+}
+
+/// The index of the comma that ends one link entry's parameters, if any.
+fn link_params_end(rest: &str) -> usize {
+    let mut in_quotes = false;
+    for (index, ch) in rest.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => return index,
+            _ => {}
+        }
+    }
+    rest.len()
+}
+
+/// Whether a link entry's parameters include a `rel` token naming `next`.
+fn rel_contains_next(params: &str) -> bool {
+    params.split(';').any(|param| {
+        let Some((name, value)) = param.split_once('=') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("rel")
+            && value
+                .trim()
+                .trim_matches('"')
+                .split_ascii_whitespace()
+                .any(|rel| rel.eq_ignore_ascii_case("next"))
+    })
+}
+
 #[cfg(any(test, all(target_arch = "wasm32", feature = "wasm")))]
 const fn stream_name(kind: StreamKind) -> &'static str {
     match kind {
@@ -487,6 +575,9 @@ const fn stream_name(kind: StreamKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
 
     #[derive(Clone, Default)]
@@ -499,6 +590,132 @@ mod tests {
         ) -> impl core::future::Future<Output = Result<HttpResponse>> {
             core::future::ready(Err(Error::Transport("unused".to_owned())))
         }
+    }
+
+    #[derive(Clone)]
+    struct FixedResponse {
+        response: HttpResponse,
+        requests: Rc<RefCell<Vec<HttpRequest>>>,
+    }
+
+    impl FixedResponse {
+        fn new(response: HttpResponse) -> Self {
+            Self {
+                response,
+                requests: Rc::default(),
+            }
+        }
+    }
+
+    impl Transport for FixedResponse {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> impl core::future::Future<Output = Result<HttpResponse>> {
+            self.requests.borrow_mut().push(request);
+            core::future::ready(Ok(self.response.clone()))
+        }
+    }
+
+    fn block_on<F: core::future::Future>(future: F) -> F::Output {
+        let mut future = core::pin::pin!(future);
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            core::task::Poll::Ready(output) => output,
+            core::task::Poll::Pending => panic!("the fixed transport never pends"),
+        }
+    }
+
+    const ACCOUNT_PAGE: &str = r#"[{"id":"10","acct":"a"},{"id":"11","acct":"b"}]"#;
+    const SHORT_ACCOUNT_PAGE: &str = r#"[{"id":"10","acct":"a"}]"#;
+
+    fn fetch_account_page(body: &str, link: Option<&str>, params: &PageParams) -> Page<Account> {
+        let instance = Instance::parse("https://nodus.example").expect("valid instance");
+        let transport = FixedResponse::new(HttpResponse {
+            status: 200,
+            retry_after_s: None,
+            link: link.map(str::to_owned),
+            body: body.as_bytes().to_vec(),
+        });
+        let client = RestInstance::with_transport(&instance, "token", transport);
+        let request = client.get(
+            client
+                .page_url("/api/v1/accounts/1/followers", params)
+                .expect("valid page url"),
+        );
+        block_on(client.fetch_page(request, params)).expect("page decodes")
+    }
+
+    #[test]
+    fn link_next_cursor_replaces_item_id_for_join_table_pages() {
+        let link = concat!(
+            "<https://nodus.example/api/v1/accounts/1/followers?max_id=987654>",
+            "; rel=\"next\""
+        );
+        let page = fetch_account_page(ACCOUNT_PAGE, Some(link), &PageParams::first(2));
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|account| account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10", "11"]
+        );
+        assert_eq!(page.next_max_id.as_deref(), Some("987654"));
+    }
+
+    #[test]
+    fn short_filtered_page_uses_link_next_cursor() {
+        let link = "</api/v1/accounts/1/followers?max_id=555>; rel=\"next\"";
+        let page = fetch_account_page(SHORT_ACCOUNT_PAGE, Some(link), &PageParams::first(20));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next_max_id.as_deref(), Some("555"));
+    }
+
+    #[test]
+    fn final_page_with_only_a_prev_link_has_no_next_cursor() {
+        let link = concat!(
+            "<https://nodus.example/api/v1/accounts/1/followers?max_id=1>",
+            "; rel=\"prev\""
+        );
+        let page = fetch_account_page(ACCOUNT_PAGE, Some(link), &PageParams::first(2));
+        assert_eq!(page.next_max_id, None);
+    }
+
+    #[test]
+    fn link_parser_selects_next_when_prev_comes_first() {
+        let link = concat!(
+            "<https://nodus.example/api/v1/accounts/1/followers?max_id=1>; rel=\"prev\", ",
+            "<https://nodus.example/api/v1/accounts/1/followers?max_id=2>; rel=\"next\""
+        );
+        let page = fetch_account_page(ACCOUNT_PAGE, Some(link), &PageParams::first(2));
+        assert_eq!(page.next_max_id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn link_next_cursor_accepts_absolute_and_relative_targets() {
+        let base = Url::parse("https://nodus.example/api/v1/accounts/1/followers?limit=20")
+            .expect("valid url");
+        for target in [
+            "https://nodus.example/api/v1/accounts/1/followers?max_id=42",
+            "/api/v1/accounts/1/followers?max_id=42",
+            "?max_id=42",
+        ] {
+            let header = format!("<{target}>; rel=\"next\"");
+            assert_eq!(
+                next_max_id_from_link(&header, &base).as_deref(),
+                Some("42"),
+                "target {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_without_link_header_keeps_last_item_fallback() {
+        let full = fetch_account_page(ACCOUNT_PAGE, None, &PageParams::first(2));
+        assert_eq!(full.next_max_id.as_deref(), Some("11"));
+
+        let short = fetch_account_page(SHORT_ACCOUNT_PAGE, None, &PageParams::first(20));
+        assert_eq!(short.next_max_id, None);
     }
 
     #[test]

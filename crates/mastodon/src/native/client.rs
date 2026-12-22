@@ -93,6 +93,13 @@ impl Transport for ReqwestTransport {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u32>().ok());
+        let link_values: Vec<&str> = response
+            .headers()
+            .get_all(reqwest::header::LINK)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        let link = (!link_values.is_empty()).then(|| link_values.join(", "));
         let body = response
             .bytes()
             .await
@@ -101,6 +108,7 @@ impl Transport for ReqwestTransport {
         Ok(HttpResponse {
             status,
             retry_after_s,
+            link,
             body,
         })
     }
