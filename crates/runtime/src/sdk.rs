@@ -814,15 +814,18 @@ where
 
     /// Turns server-side sync on or off; telemetry is a separate consent.
     ///
-    /// The state changes only after the server accepted it: a toggle that flips on
-    /// a failed request would claim a consent nobody granted.
+    /// The state changes only after the server accepted it, and records the
+    /// settings the server returned: a toggle that flips on a failed request, or
+    /// a request recorded instead of the answer, would claim a consent the
+    /// server never confirmed.
     pub async fn set_sync(
         &self,
         enable: bool,
         telemetry_opt_in: bool,
     ) -> Result<(), SdkError<I::Error, D::Error>> {
         let epoch = self.session_epoch.get();
-        self.discovery
+        let settings = self
+            .discovery
             .set_sync(enable, telemetry_opt_in)
             .await
             .map_err(SdkError::Discovery)?;
@@ -830,8 +833,8 @@ where
             return Ok(());
         }
         self.dispatch(Command::SyncChanged(SyncConsent {
-            enabled: enable,
-            telemetry_opt_in,
+            enabled: settings.sync_enabled,
+            telemetry_opt_in: settings.telemetry_opt_in,
         }));
         Ok(())
     }

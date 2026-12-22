@@ -75,6 +75,42 @@ pub use client::DiscoveryClient;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 pub use wasm::BrowserDiscovery;
 
+/// How `set_sync` writes the two independent consent switches.
+///
+/// Only the fully-off request is a `DELETE`: that is the one operation the server
+/// treats as "forget the token and everything derived from it". Turning sync off
+/// while keeping telemetry, or leaving sync off with telemetry unchanged, must use
+/// `PUT` so the server preserves the telemetry choice.
+#[cfg(any(
+    feature = "native",
+    all(target_arch = "wasm32", feature = "wasm"),
+    test
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SyncWrite {
+    /// `DELETE /api/v1/sync/token`, which also purges telemetry.
+    Delete,
+    /// `PUT /api/v1/sync/token`, carrying the two consent switches.
+    Put(nodus_shared::SyncTokenRequest),
+}
+
+/// Chooses the request `set_sync` makes for the requested consent pair.
+#[cfg(any(
+    feature = "native",
+    all(target_arch = "wasm32", feature = "wasm"),
+    test
+))]
+pub(crate) fn sync_write(enable: bool, telemetry_opt_in: bool) -> SyncWrite {
+    if enable || telemetry_opt_in {
+        SyncWrite::Put(nodus_shared::SyncTokenRequest {
+            enable,
+            telemetry_opt_in,
+        })
+    } else {
+        SyncWrite::Delete
+    }
+}
+
 /// Resolves a static discovery path against `base` using `Url`'s path-segment writer.
 ///
 /// Preserves any path prefix on `base` and rejects empty or dot segments so path
@@ -133,7 +169,49 @@ pub(crate) fn feed_action_url(base: &url::Url, feed_id: &str, action: &str) -> R
 mod tests {
     use url::Url;
 
-    use super::{feed_action_url, resolve_url};
+    use super::{SyncWrite, feed_action_url, resolve_url, sync_write};
+
+    #[test]
+    fn sync_write_uses_delete_only_when_both_consents_are_off() {
+        let cases: [(bool, bool, &str, Option<serde_json::Value>); 4] = [
+            (
+                true,
+                true,
+                "PUT",
+                Some(serde_json::json!({"enable": true, "telemetry_opt_in": true})),
+            ),
+            (
+                true,
+                false,
+                "PUT",
+                Some(serde_json::json!({"enable": true, "telemetry_opt_in": false})),
+            ),
+            (
+                false,
+                true,
+                "PUT",
+                Some(serde_json::json!({"enable": false, "telemetry_opt_in": true})),
+            ),
+            (false, false, "DELETE", None),
+        ];
+        for (enable, telemetry_opt_in, expected_method, expected_body) in cases {
+            let (method, body) = match sync_write(enable, telemetry_opt_in) {
+                SyncWrite::Delete => ("DELETE", None),
+                SyncWrite::Put(payload) => (
+                    "PUT",
+                    Some(serde_json::to_value(payload).expect("serialises")),
+                ),
+            };
+            assert_eq!(
+                method, expected_method,
+                "method for ({enable}, {telemetry_opt_in})"
+            );
+            assert_eq!(
+                body, expected_body,
+                "body for ({enable}, {telemetry_opt_in})"
+            );
+        }
+    }
 
     #[test]
     fn resolve_url_preserves_base_path_prefix() {

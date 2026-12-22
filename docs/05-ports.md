@@ -121,7 +121,7 @@ pub trait Discovery {
     fn refresh(&self, feed_id: &str) -> impl Future<Output = Result<AccountFeed, Self::Error>>;
     fn send_events(&self, batch: &EventBatch) -> impl Future<Output = Result<(), Self::Error>>;
     fn set_sync(&self, enable: bool, telemetry_opt_in: bool)
-        -> impl Future<Output = Result<(), Self::Error>>;
+        -> impl Future<Output = Result<SyncSettings, Self::Error>>;
 }
 ```
 
@@ -130,11 +130,16 @@ Our API, not Mastodon's: `meta` reports the contract version and feature flags,
 recommended *posts*, `refresh` recomputes under the server's 30-second
 floor and returns the new snapshot, `send_events` reports interactions, and
 `set_sync` carries two independent consents (server-side sync, and telemetry) in one
-call so they cannot be granted separately by accident. The two feeds are separate
-methods rather than one generic one because the server gives them different lifetimes:
-an account snapshot is reused for `SNAPSHOT_REUSE` (ten minutes), while a fresh post
-page is always new work — so a caller that conflated them would either re-rank accounts
-on every reload or serve a stale "anything new?". The `append` decision lives in
+call so they cannot be granted separately by accident. `set_sync` returns the
+`SyncSettings` the server reports, which can be narrower than the request — telemetry
+is only kept if it had been opted into already — so the caller records that answer
+rather than what it asked for. Sending the two consents as one `PUT` is why turning
+sync off while keeping telemetry is not the `DELETE`, which also purges telemetry.
+The two feeds are separate methods rather than one generic one because the server
+gives them different lifetimes: an account snapshot is reused for `SNAPSHOT_REUSE`
+(ten minutes), while a fresh post page is always new work — so a caller that
+conflated them would either re-rank accounts on every reload or serve a stale
+"anything new?". The `append` decision lives in
 `Sdk::load_posts`, which knows whether the caller passed a cursor. `refresh` returns an
 `AccountFeed` rather than `()` because a recompute is also a read: the caller
 usually wants to render the result it just caused.

@@ -6,7 +6,7 @@ use nodus_client_core::model::{
     SearchResults, Status,
 };
 use nodus_client_core::{InstanceApi, StreamKind};
-use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed};
+use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed, SyncSettings};
 use nodus_state::{Command, Discovery, SyncConsent, TimelineRequest};
 
 use nodus_persist::MemoryPersistence;
@@ -73,8 +73,8 @@ impl Discovery for Consented {
         &self,
         _enable: bool,
         _telemetry_opt_in: bool,
-    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
-        fail::<()>()
+    ) -> impl core::future::Future<Output = Result<SyncSettings, Self::Error>> {
+        fail::<SyncSettings>()
     }
 }
 
@@ -171,6 +171,61 @@ fn the_server_is_what_answers_whether_sync_is_on() {
         Some(true),
         "the answer is state, not a local flag"
     );
+}
+
+#[test]
+fn set_sync_records_the_settings_the_server_reported() {
+    let cases = [
+        // Sync off with telemetry kept: the server preserves the telemetry consent.
+        (
+            (false, true),
+            SyncSettings {
+                sync_enabled: false,
+                telemetry_opt_in: true,
+            },
+        ),
+        // The answer can be narrower than the request: telemetry was never on, so
+        // recording the request would claim a consent the server does not hold.
+        (
+            (false, true),
+            SyncSettings {
+                sync_enabled: false,
+                telemetry_opt_in: false,
+            },
+        ),
+        // Sync on: the consent recorded is the one the server confirmed.
+        (
+            (true, true),
+            SyncSettings {
+                sync_enabled: true,
+                telemetry_opt_in: true,
+            },
+        ),
+    ];
+    for ((enable, telemetry_opt_in), answer) in cases {
+        let discovery = GatedDiscovery::default();
+        let slot: GateSlot<Result<SyncSettings, Unavailable>> = pending_slot();
+        *slot.borrow_mut() = Some(Ok(answer));
+        discovery.set_sync.borrow_mut().push_back(slot);
+        let sdk = Sdk::new(
+            UnavailableBackend,
+            discovery,
+            MemoryPersistence::new(),
+            FixedClock::at(1_000),
+        );
+        sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+        block_on(sdk.set_sync(enable, telemetry_opt_in)).expect("the server accepted it");
+
+        assert_eq!(
+            sdk.state().sync.get(),
+            Some(SyncConsent {
+                enabled: answer.sync_enabled,
+                telemetry_opt_in: answer.telemetry_opt_in,
+            }),
+            "the recorded consent is the server's answer for ({enable}, {telemetry_opt_in})"
+        );
+    }
 }
 
 #[test]
@@ -1380,8 +1435,8 @@ impl Discovery for PagedDiscovery {
         &self,
         _enable: bool,
         _telemetry_opt_in: bool,
-    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
-        fail::<()>()
+    ) -> impl core::future::Future<Output = Result<SyncSettings, Self::Error>> {
+        fail::<SyncSettings>()
     }
 }
 
@@ -1434,8 +1489,8 @@ impl Discovery for FeedProbe {
         &self,
         _enable: bool,
         _telemetry_opt_in: bool,
-    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
-        fail::<()>()
+    ) -> impl core::future::Future<Output = Result<SyncSettings, Self::Error>> {
+        fail::<SyncSettings>()
     }
 }
 
@@ -1931,7 +1986,7 @@ struct GatedDiscovery {
     posts: GateQueue<PostFeed>,
     me: GateQueue<MeResponse>,
     meta: GateQueue<Meta>,
-    set_sync: GateQueue<()>,
+    set_sync: GateQueue<SyncSettings>,
 }
 
 impl Discovery for GatedDiscovery {
@@ -1997,7 +2052,7 @@ impl Discovery for GatedDiscovery {
         &self,
         _enable: bool,
         _telemetry_opt_in: bool,
-    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
+    ) -> impl core::future::Future<Output = Result<SyncSettings, Self::Error>> {
         let gate = self.set_sync.borrow_mut().pop_front();
         if let Some(slot) = gate {
             return Scripted::Pending(slot);
@@ -2527,7 +2582,7 @@ fn sign_out_mid_capabilities_load_discards_capabilities() {
 #[test]
 fn sign_out_mid_sync_toggle_discards_the_consent() {
     let discovery = GatedDiscovery::default();
-    let slot: GateSlot<Result<(), Unavailable>> = pending_slot();
+    let slot: GateSlot<Result<SyncSettings, Unavailable>> = pending_slot();
     discovery.set_sync.borrow_mut().push_back(slot.clone());
     let sdk = Sdk::new(
         UnavailableBackend,
@@ -2540,7 +2595,10 @@ fn sign_out_mid_sync_toggle_discards_the_consent() {
     let mut toggling = core::pin::pin!(sdk.set_sync(true, true));
     poll_pending(toggling.as_mut());
     block_on(sdk.sign_out()).expect("sign out succeeds");
-    *slot.borrow_mut() = Some(Ok(()));
+    *slot.borrow_mut() = Some(Ok(SyncSettings {
+        sync_enabled: true,
+        telemetry_opt_in: true,
+    }));
     poll_ready(toggling.as_mut()).expect("request itself succeeded");
 
     assert_eq!(sdk.state().sync.get(), None);

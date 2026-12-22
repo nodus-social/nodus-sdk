@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use nodus_shared::{
     AccountFeed, ApiErrorBody, CONTRACT_VERSION, EventBatch, MIN_CONTRACT_VERSION, MeResponse,
-    Meta, PostFeed, SyncTokenRequest,
+    Meta, PostFeed, SyncSettings,
 };
 use nodus_state::Discovery;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -192,25 +192,14 @@ impl Discovery for DiscoveryClient {
         send_empty(request, Method::POST, path).await
     }
 
-    async fn set_sync(&self, enable: bool, telemetry_opt_in: bool) -> Result<()> {
+    async fn set_sync(&self, enable: bool, telemetry_opt_in: bool) -> Result<SyncSettings> {
         let path = "/api/v1/sync/token";
         let url = self.url(path)?;
-        if enable {
-            let payload = SyncTokenRequest {
-                enable,
-                telemetry_opt_in,
-            };
-            send_empty(
-                self.request(Method::PUT, url).json(&payload),
-                Method::PUT,
-                path,
-            )
-            .await
-        } else {
-            // The opt-out path is a delete: the server wipes the stored token and
-            // the derived data, and the client keeps its own copy.
-            send_empty(self.request(Method::DELETE, url), Method::DELETE, path).await
-        }
+        let request = match crate::sync_write(enable, telemetry_opt_in) {
+            crate::SyncWrite::Delete => self.request(Method::DELETE, url),
+            crate::SyncWrite::Put(payload) => self.request(Method::PUT, url).json(&payload),
+        };
+        fetch(request).await
     }
 }
 
@@ -354,9 +343,248 @@ struct TooOldFields {
 
 #[cfg(test)]
 mod tests {
-    use super::{Token, decode_error, status_error};
-    use crate::Error;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use nodus_shared::SyncSettings;
+    use nodus_state::Discovery;
     use reqwest::StatusCode;
+    use url::Url;
+
+    use super::{DiscoveryClient, Token, decode_error, status_error};
+    use crate::Error;
+
+    /// One request as the stub server saw it.
+    #[derive(Debug, Clone)]
+    struct SeenRequest {
+        method: String,
+        path: String,
+        content_type: Option<String>,
+        body: String,
+    }
+
+    /// A loopback HTTP server that answers every request with one fixed body.
+    struct StubServer {
+        base: String,
+        seen: Arc<Mutex<Vec<SeenRequest>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl StubServer {
+        fn start(response_body: impl Into<String>) -> Self {
+            let response_body = response_body.into();
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking stub listener");
+            let addr = listener.local_addr().expect("stub address");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_seen = Arc::clone(&seen);
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).expect("blocking stub stream");
+                    if let Some(request) = read_request(&mut stream) {
+                        thread_seen
+                            .lock()
+                            .expect("seen requests lock")
+                            .push(request);
+                        respond(stream, 200, response_body.as_str());
+                    }
+                }
+            });
+            Self {
+                base: format!("http://{addr}"),
+                seen,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn base(&self) -> &str {
+            &self.base
+        }
+
+        fn seen(&self) -> Vec<SeenRequest> {
+            self.seen.lock().expect("seen requests lock").clone()
+        }
+    }
+
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<SeenRequest> {
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next()?.split_whitespace();
+        let method = request_line.next()?.to_owned();
+        let target = request_line.next()?;
+        let path = target.split('?').next()?.to_owned();
+        let mut content_length = 0_usize;
+        let mut content_type = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().ok()?;
+                } else if name.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(value.trim().to_owned());
+                }
+            }
+        }
+        let mut body = bytes[header_end..].to_vec();
+        while body.len() < content_length {
+            let read = stream.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buffer[..read]);
+        }
+        body.truncate(content_length);
+        Some(SeenRequest {
+            method,
+            path,
+            content_type,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        })
+    }
+
+    fn respond(mut stream: TcpStream, status: u16, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn block_on<F: core::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn set_sync_sends_the_expected_method_and_body_for_all_consent_combinations() {
+        // The answer is what the server reports for that case, not the request
+        // echoed back: a `DELETE` purges telemetry, so it answers `false`/`false`.
+        let cases: [(bool, bool, &str, Option<serde_json::Value>, SyncSettings); 4] = [
+            (
+                true,
+                true,
+                "PUT",
+                Some(serde_json::json!({"enable": true, "telemetry_opt_in": true})),
+                SyncSettings {
+                    sync_enabled: true,
+                    telemetry_opt_in: true,
+                },
+            ),
+            (
+                true,
+                false,
+                "PUT",
+                Some(serde_json::json!({"enable": true, "telemetry_opt_in": false})),
+                SyncSettings {
+                    sync_enabled: true,
+                    telemetry_opt_in: false,
+                },
+            ),
+            (
+                false,
+                true,
+                "PUT",
+                Some(serde_json::json!({"enable": false, "telemetry_opt_in": true})),
+                SyncSettings {
+                    sync_enabled: false,
+                    telemetry_opt_in: true,
+                },
+            ),
+            (
+                false,
+                false,
+                "DELETE",
+                None,
+                SyncSettings {
+                    sync_enabled: false,
+                    telemetry_opt_in: false,
+                },
+            ),
+        ];
+        for (enable, telemetry_opt_in, expected_method, expected_body, answer) in cases {
+            let server = StubServer::start(serde_json::to_string(&answer).expect("answer is JSON"));
+            let base = Url::parse(server.base()).expect("valid base");
+            let client = DiscoveryClient::new(base, "remote.test", "test-token");
+
+            let settings = block_on(client.set_sync(enable, telemetry_opt_in))
+                .expect("set_sync answers with the server's settings");
+            assert_eq!(
+                settings, answer,
+                "server answer for ({enable}, {telemetry_opt_in})"
+            );
+
+            let seen = server.seen();
+            assert_eq!(seen.len(), 1);
+            let request = &seen[0];
+            assert_eq!(
+                request.method, expected_method,
+                "method for ({enable}, {telemetry_opt_in})"
+            );
+            assert_eq!(request.path, "/api/v1/sync/token");
+            match expected_body {
+                Some(expected) => {
+                    assert_eq!(
+                        request.content_type.as_deref(),
+                        Some("application/json"),
+                        "content type for ({enable}, {telemetry_opt_in})"
+                    );
+                    let actual: serde_json::Value =
+                        serde_json::from_str(&request.body).expect("JSON request body");
+                    assert_eq!(actual, expected, "body for ({enable}, {telemetry_opt_in})");
+                }
+                None => {
+                    assert!(
+                        request.body.is_empty(),
+                        "DELETE for ({enable}, {telemetry_opt_in}) carries no body"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn debug_redacts_the_token() {

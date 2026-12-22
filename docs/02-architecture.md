@@ -158,11 +158,12 @@ itself doing the I/O: `sign_in` → `SignedIn`, `sign_out` → `SignedOut` then
 `persistence.clear()`, `load_timeline` → `TimelineLoaded`, `load_feed` →
 `FeedLoaded`, `restore_home_timeline` → `TimelineLoaded` (cache misses and decode
 failures are swallowed; the network request that follows refills it).
-`report_events` reports outward and changes no state; `set_sync` records consent
-after the server accepts it. Every async loader captures the session epoch before
-awaiting and discards its completion if the account changed meanwhile; `ensure_page`
-also re-checks the held page's cursor after awaiting, so a continuation fetched
-against a replaced cursor cannot clobber a refreshed page.
+`report_events` reports outward and changes no state; `set_sync` records the
+settings the server reports once it has accepted the request. Every async loader
+captures the session epoch before awaiting and discards its completion if the
+account changed meanwhile; `ensure_page` also re-checks the held page's cursor
+after awaiting, so a continuation fetched against a replaced cursor cannot clobber
+a refreshed page.
 
 ## The state tree
 

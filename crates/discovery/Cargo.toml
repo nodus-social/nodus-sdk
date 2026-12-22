@@ -32,5 +32,8 @@ native = ["dep:reqwest"]
 # The browser transport, for the web client; only built for `wasm32`.
 wasm = ["dep:gloo-net", "dep:web-sys", "dep:wasm-bindgen"]
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["rt", "time", "net"] }
+
 [lints]
 workspace = true

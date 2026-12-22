@@ -7,7 +7,7 @@
 
 use core::future::Future;
 
-use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed};
+use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed, SyncSettings};
 
 /// The recommendation service, as the client needs it.
 pub trait Discovery {
@@ -44,9 +44,13 @@ pub trait Discovery {
     fn me(&self) -> impl Future<Output = Result<MeResponse, Self::Error>>;
 
     /// Turns server-side sync on or off, and sets the independent telemetry opt-in.
+    ///
+    /// Returns the consent settings the server reports after applying the change.
+    /// That answer can be narrower than the request (for example when telemetry
+    /// had never been enabled), so callers record it rather than their request.
     fn set_sync(
         &self,
         enable: bool,
         telemetry_opt_in: bool,
-    ) -> impl Future<Output = Result<(), Self::Error>>;
+    ) -> impl Future<Output = Result<SyncSettings, Self::Error>>;
 }

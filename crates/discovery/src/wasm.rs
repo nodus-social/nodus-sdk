@@ -11,7 +11,7 @@ use core::fmt;
 use gloo_net::http::{Headers, Request, RequestBuilder, Response};
 use nodus_shared::{
     AccountFeed, ApiErrorBody, CONTRACT_VERSION, EventBatch, MIN_CONTRACT_VERSION, MeResponse,
-    Meta, PostFeed, SyncTokenRequest,
+    Meta, PostFeed, SyncSettings,
 };
 use nodus_state::Discovery;
 use serde::Deserialize;
@@ -123,7 +123,15 @@ async fn fetch<T: DeserializeOwned>(
     method: &str,
     path: &str,
 ) -> Result<T> {
-    let response = build(request, method, path)?
+    fetch_request(build(request, method, path)?, method, path).await
+}
+
+async fn fetch_request<T: DeserializeOwned>(
+    request: Request,
+    method: &str,
+    path: &str,
+) -> Result<T> {
+    let response = request
         .send()
         .await
         .map_err(|error| Error::Transport(format!("{method} {path}: {error}")))?;
@@ -201,19 +209,16 @@ impl Discovery for BrowserDiscovery {
         send_empty(request, "POST", path).await
     }
 
-    async fn set_sync(&self, enable: bool, telemetry_opt_in: bool) -> Result<()> {
+    async fn set_sync(&self, enable: bool, telemetry_opt_in: bool) -> Result<SyncSettings> {
         let path = "/api/v1/sync/token";
         let url = self.url(path)?;
-        let (request, method) = if enable {
-            let payload = SyncTokenRequest {
-                enable,
-                telemetry_opt_in,
-            };
-            (json_request(self.put(&url), &payload)?, "PUT")
-        } else {
-            (build(self.delete(&url), "DELETE", path)?, "DELETE")
-        };
-        send_empty(request, method, path).await
+        match crate::sync_write(enable, telemetry_opt_in) {
+            crate::SyncWrite::Delete => fetch(self.delete(&url), "DELETE", path).await,
+            crate::SyncWrite::Put(payload) => {
+                let request = json_request(self.put(&url), &payload)?;
+                fetch_request(request, "PUT", path).await
+            }
+        }
     }
 }
 

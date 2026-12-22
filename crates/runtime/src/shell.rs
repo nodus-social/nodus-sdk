@@ -13,7 +13,7 @@ use nodus_client_core::{
     SearchResults, Status, StreamKind,
 };
 use nodus_persist::MemoryPersistence;
-use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed};
+use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed, SyncSettings};
 use nodus_state::Discovery;
 
 use crate::clock::SystemClock;
@@ -270,7 +270,7 @@ impl Discovery for UnavailableBackend {
         &self,
         _enable: bool,
         _telemetry_opt_in: bool,
-    ) -> impl Future<Output = Result<(), Self::Error>> {
+    ) -> impl Future<Output = Result<SyncSettings, Self::Error>> {
         unavailable()
     }
 }
