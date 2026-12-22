@@ -117,6 +117,10 @@ impl<T: Transport> MisskeyInstance<T> {
             }
         }
         match response.status {
+            // The mutating verbs — delete a note, favourite, react, follow — answer with
+            // 204 No Content and a 0-byte body, so an empty success is still a success;
+            // only a body that is present and not JSON is a decode error.
+            200..=299 if response.status == 204 || response.body.is_empty() => Ok(Value::Null),
             200..=299 => serde_json::from_slice(&response.body)
                 .map_err(|error| Error::Decode(error.to_string())),
             401 | 403 => Err(Error::Unauthorized),
@@ -713,6 +717,14 @@ mod tests {
         }
     }
 
+    fn no_content() -> HttpResponse {
+        HttpResponse {
+            status: 204,
+            retry_after_s: None,
+            body: Vec::new(),
+        }
+    }
+
     fn block_on<F: core::future::Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);
         let mut context = core::task::Context::from_waker(core::task::Waker::noop());
@@ -943,6 +955,40 @@ mod tests {
         assert_eq!(sent[0].url, "https://misskey.example/api/i/move");
         assert_eq!(sent[0].body["moveToAccount"], json!("heir@remote.test"));
         assert_eq!(sent[1].url, "https://misskey.example/api/i");
+    }
+
+    #[test]
+    fn delete_status_treats_a_204_no_content_as_success() {
+        let (client, requests) = instance_with(vec![no_content()]);
+
+        block_on(client.delete_status("n1")).expect("204 No Content is a successful delete");
+
+        let sent = &requests.borrow()[0];
+        assert_eq!(sent.url, "https://misskey.example/api/notes/delete");
+        assert_eq!(sent.body, json!({ "noteId": "n1", "i": "token" }));
+    }
+
+    #[test]
+    fn an_empty_200_body_is_also_a_success() {
+        let (client, _) = instance_with(vec![HttpResponse {
+            status: 200,
+            retry_after_s: None,
+            body: Vec::new(),
+        }]);
+
+        block_on(client.delete_status("n1")).expect("an empty success body is not a decode error");
+    }
+
+    #[test]
+    fn a_non_empty_2xx_body_that_is_not_json_stays_a_decode_error() {
+        let (client, _) = instance_with(vec![HttpResponse {
+            status: 200,
+            retry_after_s: None,
+            body: b"not json".to_vec(),
+        }]);
+
+        let error = block_on(client.delete_status("n1")).expect_err("the body is garbled");
+        assert!(matches!(error, Error::Decode(_)), "got {error:?}");
     }
 
     #[test]

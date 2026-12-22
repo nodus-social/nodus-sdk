@@ -85,6 +85,14 @@ fn ok_json(json: &Value) -> HttpResponse {
     }
 }
 
+fn no_content() -> HttpResponse {
+    HttpResponse {
+        status: 204,
+        retry_after_s: None,
+        body: Vec::new(),
+    }
+}
+
 fn block_on<F: core::future::Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
     let mut context = core::task::Context::from_waker(core::task::Waker::noop());
@@ -175,6 +183,70 @@ fn unreact_deletes_by_note_id_alone_and_reads_the_remaining_tally() {
     assert_eq!(requests[1].url, "https://misskey.example/api/notes/show");
     assert!(!reactions.contains("❤️"));
     assert_eq!(reactions.count(":blob:"), 1);
+}
+
+#[test]
+fn favourite_accepts_a_204_no_content_response() {
+    // A real Misskey server answers the favourite verb with 204 and no body, so the
+    // verb's own outcome is all the state there is to report.
+    let (client, requests) = instance_with(vec![no_content()]);
+
+    let favourited = block_on(client.favourite("n1")).expect("204 No Content is a success");
+
+    let sent = &requests.borrow()[0];
+    assert_eq!(
+        sent.url,
+        "https://misskey.example/api/notes/favorites/create"
+    );
+    assert_eq!(sent.body, json!({ "noteId": "n1", "i": "token" }));
+    assert!(favourited);
+}
+
+#[test]
+fn unfavourite_accepts_a_204_no_content_response() {
+    let (client, requests) = instance_with(vec![no_content()]);
+
+    let favourited = block_on(client.unfavourite("n1")).expect("204 No Content is a success");
+
+    let sent = &requests.borrow()[0];
+    assert_eq!(
+        sent.url,
+        "https://misskey.example/api/notes/favorites/delete"
+    );
+    assert_eq!(sent.body, json!({ "noteId": "n1", "i": "token" }));
+    assert!(!favourited);
+}
+
+#[test]
+fn react_accepts_a_204_no_content_response_then_reads_the_tally() {
+    let note = json!({ "id": "n1", "reactions": { "❤️": 2 } });
+    let (client, requests) = instance_with(vec![no_content(), ok_json(&note)]);
+
+    let reactions = block_on(client.react("n1", "❤️")).expect("204 No Content is a success");
+
+    let requests = requests.borrow();
+    assert_eq!(
+        requests[0].url,
+        "https://misskey.example/api/notes/reactions/create"
+    );
+    assert_eq!(requests[1].url, "https://misskey.example/api/notes/show");
+    assert_eq!(reactions.count("❤️"), 2);
+}
+
+#[test]
+fn unreact_accepts_a_204_no_content_response_then_reads_the_tally() {
+    let note = json!({ "id": "n1", "reactions": {} });
+    let (client, requests) = instance_with(vec![no_content(), ok_json(&note)]);
+
+    let reactions = block_on(client.unreact("n1", "❤️")).expect("204 No Content is a success");
+
+    let requests = requests.borrow();
+    assert_eq!(
+        requests[0].url,
+        "https://misskey.example/api/notes/reactions/delete"
+    );
+    assert_eq!(requests[1].url, "https://misskey.example/api/notes/show");
+    assert!(reactions.is_empty());
 }
 
 #[test]
