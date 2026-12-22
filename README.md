@@ -130,11 +130,15 @@ pinning and versioning rules that already cover that case.
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p nodus-client-sdk --features native
+cargo clippy -p nodus-client-sdk --features native --all-targets -- -D warnings
 cargo check --workspace --target wasm32-unknown-unknown
 ```
 
 The `wasm32` check matters: this repository is compiled for both targets, and a
-dependency that only builds on one of them is a bug.
+dependency that only builds on one of them is a bug. The `--features native` commands
+matter too: the native probe in `nodus-client-sdk` sits behind a non-default feature,
+so without them its code and tests are compiled and run by nothing.
 
 ## Status
 

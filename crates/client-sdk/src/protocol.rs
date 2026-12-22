@@ -140,7 +140,7 @@ impl Protocol {
 /// A failed request is evidence of absence, not an error: an instance that does not
 /// answer `/api/meta` is still a Mastodon instance if `/api/v2/instance` answered. Older
 /// Mastodon-compatible servers publish only `/api/v1/instance`, so that route is the
-/// fallback when `/api/v2/instance` fails.
+/// fallback when `/api/v2/instance` does not answer with a Mastodon document.
 ///
 /// A non-empty base is validated through [`Instance::parse`] before any request.
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -154,8 +154,8 @@ pub async fn detect(base: &str) -> Option<Protocol> {
     let nodus = fetch(&client, &format!("{base}/api/v1/nodus/capabilities")).await;
     let misskey = post_json(&client, &format!("{base}/api/meta")).await;
     let mastodon = match fetch(&client, &format!("{base}/api/v2/instance")).await {
-        Some(document) => Some(document),
-        None => fetch(&client, &format!("{base}/api/v1/instance")).await,
+        Some(document) if is_mastodon(&document) => Some(document),
+        _ => fetch(&client, &format!("{base}/api/v1/instance")).await,
     };
     Probe {
         nodus: nodus.as_ref(),
@@ -174,8 +174,8 @@ pub async fn detect(base: &str) -> Option<Protocol> {
     let nodus = fetch_wasm(&format!("{base}/api/v1/nodus/capabilities")).await;
     let misskey = post_json_wasm(&format!("{base}/api/meta")).await;
     let mastodon = match fetch_wasm(&format!("{base}/api/v2/instance")).await {
-        Some(document) => Some(document),
-        None => fetch_wasm(&format!("{base}/api/v1/instance")).await,
+        Some(document) if is_mastodon(&document) => Some(document),
+        _ => fetch_wasm(&format!("{base}/api/v1/instance")).await,
     };
     Probe {
         nodus: nodus.as_ref(),
@@ -217,15 +217,15 @@ pub async fn capabilities(base: &str) -> Vec<String> {
 
 /// Normalises a probe base and rejects unsafe schemes and non-loopback plain HTTP.
 ///
-/// Empty is a valid base only in the browser, where the probe resolves against the
-/// page's own origin; a native caller must name the instance it is probing.
+/// An empty base, or a bare `/`, is valid only in the browser, where the probe resolves
+/// against the page's own origin; a native caller must name the instance it is probing.
 #[cfg(any(
     all(feature = "native", not(target_arch = "wasm32")),
     target_arch = "wasm32"
 ))]
 fn probe_base(base: &str) -> Option<String> {
     let trimmed = base.trim();
-    if trimmed.is_empty() && cfg!(target_arch = "wasm32") {
+    if cfg!(target_arch = "wasm32") && trimmed.trim_matches('/').is_empty() {
         return Some(String::new());
     }
     Instance::parse(trimmed)
@@ -622,6 +622,72 @@ mod tests {
             let server =
                 Server::start(
                     |request| match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", "/api/v1/instance") => (
+                            200,
+                            json!({ "version": "3.5.0", "domain": "pleroma.example" }).to_string(),
+                        ),
+                        _ => (404, "{}".to_owned()),
+                    },
+                );
+
+            assert_eq!(
+                block_on(detect(server.base())),
+                Some(Protocol::Mastodon),
+                "stub requests: {:?}",
+                server.seen()
+            );
+            let seen = server.seen();
+            assert!(
+                seen.iter()
+                    .any(|request| request.method == "GET" && request.path == "/api/v2/instance")
+            );
+            assert!(
+                seen.iter()
+                    .any(|request| request.method == "GET" && request.path == "/api/v1/instance")
+            );
+        }
+
+        #[test]
+        fn mastodon_v2_instance_wins_when_it_answers_first() {
+            let server =
+                Server::start(
+                    |request| match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", "/api/v2/instance") => {
+                            (200, json!({ "version": "4.3.0" }).to_string())
+                        }
+                        ("GET", "/api/v1/instance") => (
+                            200,
+                            json!({ "version": "3.5.0", "domain": "pleroma.example" }).to_string(),
+                        ),
+                        _ => (404, "{}".to_owned()),
+                    },
+                );
+
+            assert_eq!(
+                block_on(detect(server.base())),
+                Some(Protocol::Mastodon),
+                "stub requests: {:?}",
+                server.seen()
+            );
+            let seen = server.seen();
+            assert!(
+                seen.iter()
+                    .any(|request| request.method == "GET" && request.path == "/api/v2/instance")
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|request| request.path == "/api/v1/instance"),
+                "v1 must not be probed when v2 answered: {seen:?}"
+            );
+        }
+
+        #[test]
+        fn mastodon_v1_fallback_is_probed_when_v2_is_not_a_mastodon_document() {
+            let server =
+                Server::start(
+                    |request| match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", "/api/v2/instance") => (200, json!({}).to_string()),
                         ("GET", "/api/v1/instance") => (
                             200,
                             json!({ "version": "3.5.0", "domain": "pleroma.example" }).to_string(),

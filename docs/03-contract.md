@@ -102,11 +102,14 @@ consumer outside this superproject appears — that is also the point at which a
 Every SDK PR runs:
 
 1. `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`;
-2. `cargo check --workspace --target wasm32-unknown-unknown` — the SDK is compiled
+2. `cargo test -p nodus-client-sdk --features native` and
+   `cargo clippy -p nodus-client-sdk --features native --all-targets -- -D warnings` —
+   the native probe is behind a non-default feature, so nothing else compiles it;
+3. `cargo check --workspace --target wasm32-unknown-unknown` — the SDK is compiled
    for the browser too, so a wasm-only build failure is a broken contract;
-3. a checkout of `recommender@main` and `web@main` built against the working tree.
+4. a checkout of `recommender@main` and `web@main` built against the working tree.
 
-The third step is the one that matters: it is the only place where "this change
+The fourth step is the one that matters: it is the only place where "this change
 still compiles for both consumers" is actually proven.
 
 ## Failure modes
