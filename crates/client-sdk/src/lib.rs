@@ -32,7 +32,10 @@ pub use nodus_state::{
     TimelinePage, TimelineRequest,
 };
 
-pub use nodus_protocol::{Capabilities, Feature};
+pub use nodus_protocol::{
+    BatchCall, BatchResponse, BatchResult, Capabilities, Feature, StateSyncRequest, SyncDiff,
+    SyncEvent, SyncRoot, SyncStatus, Verb,
+};
 
 /// Detect which client API an instance speaks before opening a transport.
 pub mod protocol;
@@ -42,7 +45,7 @@ pub use protocol::{Endpoints, Probe, Protocol};
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod nodus;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use nodus::{NodusClient, SyncDiff};
+pub use nodus::NodusClient;
 
 /// Mastodon's API, mapped onto the shared client model.
 #[cfg(feature = "mastodon")]
