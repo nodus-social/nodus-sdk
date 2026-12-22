@@ -22,8 +22,8 @@ use core::fmt;
 
 use nodus_client_core::model::{
     Account, Announcement, Context, Conversation, CredentialAccount, Draft, FeaturedTag, Filter,
-    List, LocalId, MarkerTimeline, Markers, MigrationRefusal, Notification, Page, PageParams,
-    Preferences, PreferencesPatch, Relationship, SearchResults, Status, StreamKind, Tag,
+    List, LocalId, MarkerTimeline, Markers, Notification, Page, PageParams, Preferences,
+    PreferencesPatch, Relationship, SearchResults, Status, StreamKind, Tag,
 };
 use nodus_client_core::rest::{HttpRequest, HttpResponse, Method, Transport};
 use nodus_client_core::{Error, Instance, Result};
@@ -77,11 +77,14 @@ impl<T: Transport> MisskeyInstance<T> {
         &self.base
     }
 
-    /// POST one JSON call. Misskey has no GET endpoints.
+    /// POST one JSON call with the token in the body's `i` field.
     ///
-    /// The token travels in the body's `i` field; Misskey rejects a request that
-    /// carries both a bearer header and `i`, and the header alone authenticates nothing.
-    async fn call(&self, path: &str, mut body: Value) -> Result<Value> {
+    /// Misskey has no GET endpoints, and it rejects a request that carries both a
+    /// bearer header and `i`, so the header alone authenticates nothing.
+    ///
+    /// Returns the raw response so migration calls can inspect the error code before
+    /// ordinary status mapping; every other call goes through [`Self::call`].
+    async fn post(&self, path: &str, mut body: Value) -> Result<HttpResponse> {
         if !self.token.is_empty() {
             if let Value::Object(ref mut fields) = body {
                 fields.insert("i".to_owned(), Value::String(self.token.clone()));
@@ -95,27 +98,15 @@ impl<T: Transport> MisskeyInstance<T> {
             headers,
             body: Some(body.to_string().into_bytes()),
         };
-        let response = self.transport.send(request).await?;
+        self.transport.send(request).await
+    }
+
+    async fn call(&self, path: &str, body: Value) -> Result<Value> {
+        let response = self.post(path, body).await?;
         self.finish(response)
     }
 
     fn finish(&self, response: HttpResponse) -> Result<Value> {
-        if !(200..=299).contains(&response.status) {
-            let code = serde_json::from_slice::<Value>(&response.body)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .pointer("/error/code")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-            if let Some(refusal) = code
-                .as_deref()
-                .and_then(MigrationRefusal::parse_misskey_code)
-            {
-                return Err(Error::MigrationRefused(refusal));
-            }
-        }
         match response.status {
             // The mutating verbs — delete a note, favourite, react, follow — answer with
             // 204 No Content and a 0-byte body, so an empty success is still a success;
@@ -738,6 +729,22 @@ mod tests {
         }
     }
 
+    fn misskey_error(status: u16, code: &str, message: &str) -> HttpResponse {
+        let body = json!({
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        })
+        .to_string();
+        HttpResponse {
+            status,
+            retry_after_s: None,
+            link: None,
+            body: body.into_bytes(),
+        }
+    }
+
     fn block_on<F: core::future::Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);
         let mut context = core::task::Context::from_waker(core::task::Waker::noop());
@@ -1163,6 +1170,32 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_user_lookup_reports_the_status_not_a_move_refusal() {
+        let (client, _) = instance_with(vec![misskey_error(404, "NO_SUCH_USER", "No such user.")]);
+
+        let error = block_on(client.account(&LocalId("missing".to_owned())))
+            .expect_err("the user does not exist");
+        assert!(
+            matches!(error, Error::Status { status: 404, .. }),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_move_to_a_missing_user_is_still_a_migration_refusal() {
+        let (client, requests) =
+            instance_with(vec![misskey_error(404, "NO_SUCH_USER", "No such user.")]);
+
+        let error =
+            block_on(client.move_account("missing")).expect_err("the move target does not exist");
+        assert!(matches!(
+            error,
+            Error::MigrationRefused(MigrationRefusal::UnknownAccount)
+        ));
+        assert_eq!(requests.borrow().len(), 1);
+    }
+
+    #[test]
     fn a_consent_refusal_is_typed_by_its_misskey_code() {
         let body = serde_json::json!({
             "error": {
@@ -1227,6 +1260,62 @@ mod tests {
             sent[3].body["alsoKnownAs"],
             json!(["old@remote.test", "heir@remote.test"])
         );
+    }
+
+    #[test]
+    fn removing_an_alias_succeeds_when_another_alias_no_longer_resolves() {
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!({ "id": "u1", "username": "me", "alsoKnownAs": ["u2", "u3", "u4"] })),
+            misskey_error(404, "NO_SUCH_USER", "No such user."),
+            ok_json(&json!({ "id": "u4", "username": "carol", "host": "remote.test" })),
+            ok_json(&json!({ "id": "u1", "username": "me" })),
+        ]);
+
+        block_on(client.remove_alias("u2")).expect("remove");
+
+        let sent = requests.borrow();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3].url, "https://misskey.example/api/i/update");
+        assert_eq!(sent[3].body["alsoKnownAs"], json!(["carol@remote.test"]));
+    }
+
+    #[test]
+    fn adding_an_alias_succeeds_when_an_existing_alias_no_longer_resolves() {
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!({ "id": "u1", "username": "me", "alsoKnownAs": ["u2", "u3"] })),
+            ok_json(&json!({ "id": "u5", "username": "heir", "host": "remote.test" })),
+            misskey_error(404, "NO_SUCH_USER", "No such user."),
+            ok_json(&json!({ "id": "u3", "username": "old", "host": "remote.test" })),
+            ok_json(&json!({ "id": "u1", "username": "me" })),
+        ]);
+
+        let alias = block_on(client.add_alias("heir@remote.test")).expect("add");
+        assert_eq!(alias.id, "u5");
+        assert_eq!(alias.accounts[0].acct, "heir@remote.test");
+
+        let sent = requests.borrow();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[1].body["username"], json!("heir"));
+        assert_eq!(sent[1].body["host"], json!("remote.test"));
+        assert_eq!(sent[4].url, "https://misskey.example/api/i/update");
+        assert_eq!(
+            sent[4].body["alsoKnownAs"],
+            json!(["old@remote.test", "heir@remote.test"])
+        );
+    }
+
+    #[test]
+    fn an_alias_write_refusal_is_typed_by_its_misskey_code() {
+        let (client, _) = instance_with(vec![
+            ok_json(&json!({ "id": "u1", "username": "me", "alsoKnownAs": ["u2"] })),
+            misskey_error(400, "YOUR_ACCOUNT_MOVED", "Your account has already moved."),
+        ]);
+
+        let error = block_on(client.remove_alias("u2")).expect_err("the account has moved");
+        assert!(matches!(
+            error,
+            Error::MigrationRefused(MigrationRefusal::AlreadyMoved)
+        ));
     }
 
     #[test]

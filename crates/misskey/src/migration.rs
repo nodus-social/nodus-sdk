@@ -8,7 +8,7 @@
 
 use nodus_client_core::actions::MigrationActions;
 use nodus_client_core::model::{Account, AccountAlias, MigrationRefusal};
-use nodus_client_core::rest::Transport;
+use nodus_client_core::rest::{HttpResponse, Transport};
 use nodus_client_core::{Error, Result};
 use serde_json::{Value, json};
 
@@ -18,7 +18,7 @@ impl<T: Transport> MigrationActions for MisskeyInstance<T> {
     type Error = Error;
 
     async fn move_account(&self, acct: &str) -> Result<Account> {
-        self.call("/api/i/move", json!({ "moveToAccount": acct }))
+        self.migration_call("/api/i/move", json!({ "moveToAccount": acct }))
             .await?;
         let me = self.call("/api/i", json!({})).await?;
         convert::account(&me).ok_or_else(|| Error::Decode("i is not an account".to_owned()))
@@ -54,12 +54,9 @@ impl<T: Transport> MigrationActions for MisskeyInstance<T> {
                 MigrationRefusal::AliasAlreadyListed,
             ));
         }
-        let mut handles = Vec::with_capacity(ids.len() + 1);
-        for id in &ids {
-            handles.push(user_by_body(self, json!({ "userId": id })).await?.acct);
-        }
+        let mut handles = self.handles_for(&ids).await?;
         handles.push(acct.to_owned());
-        self.call("/api/i/update", json!({ "alsoKnownAs": handles }))
+        self.migration_call("/api/i/update", json!({ "alsoKnownAs": handles }))
             .await?;
         Ok(AccountAlias {
             id: target.id.clone(),
@@ -72,21 +69,49 @@ impl<T: Transport> MigrationActions for MisskeyInstance<T> {
         if !ids.iter().any(|existing| existing == id) {
             return Err(Error::MigrationRefused(MigrationRefusal::AliasNotFound));
         }
-        let mut handles = Vec::with_capacity(ids.len().saturating_sub(1));
-        for existing in ids.iter().filter(|existing| existing.as_str() != id) {
-            handles.push(
-                user_by_body(self, json!({ "userId": existing }))
-                    .await?
-                    .acct,
-            );
-        }
-        self.call("/api/i/update", json!({ "alsoKnownAs": handles }))
+        let remaining: Vec<String> = ids
+            .iter()
+            .filter(|existing| existing.as_str() != id)
+            .cloned()
+            .collect();
+        let handles = self.handles_for(&remaining).await?;
+        self.migration_call("/api/i/update", json!({ "alsoKnownAs": handles }))
             .await?;
         Ok(())
     }
 }
 
 impl<T: Transport> MisskeyInstance<T> {
+    /// A migration write, translating Misskey's refusal codes before ordinary status mapping.
+    ///
+    /// Only migration endpoints get this translation: `NO_SUCH_USER` is Misskey's
+    /// ordinary 404 on every lookup endpoint, so matching it globally would turn a
+    /// missing user into a move refusal.
+    async fn migration_call(&self, path: &str, body: Value) -> Result<Value> {
+        let response = self.post(path, body).await?;
+        if let Some(refusal) = refusal(&response) {
+            return Err(Error::MigrationRefused(refusal));
+        }
+        self.finish(response)
+    }
+
+    /// Resolve existing `alsoKnownAs` ids into handles for an `i/update` rewrite.
+    ///
+    /// An id whose account no longer resolves is dropped: its handle is gone, so it
+    /// cannot be sent back, and letting it fail the resolution would leave the list
+    /// permanently unwritable.
+    async fn handles_for(&self, ids: &[String]) -> Result<Vec<String>> {
+        let mut handles = Vec::with_capacity(ids.len());
+        for id in ids {
+            match user_by_body(self, json!({ "userId": id })).await {
+                Ok(account) => handles.push(account.acct),
+                Err(Error::Status { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(handles)
+    }
+
     /// The signed-in user's alias ids, as `i` reports them.
     async fn alias_ids(&self) -> Result<Vec<String>> {
         let me = self.call("/api/i", json!({})).await?;
@@ -101,6 +126,21 @@ impl<T: Transport> MisskeyInstance<T> {
             })
             .unwrap_or_default())
     }
+}
+
+/// Recognises a Misskey migration refusal code on a failed response.
+fn refusal(response: &HttpResponse) -> Option<MigrationRefusal> {
+    if (200..=299).contains(&response.status) {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .and_then(MigrationRefusal::parse_misskey_code)
+        })
 }
 
 /// Resolve one user through `users/show`.
