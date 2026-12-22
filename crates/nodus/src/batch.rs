@@ -1,102 +1,100 @@
 //! Several requests in one round trip.
 //!
 //! The cost we are removing is not the bytes, it is the round trips: a timeline that
-//! needs the statuses, their authors, the favourites and the relationship of each one
-//! pays a round trip per shape, and on a mobile connection that is the whole latency
-//! budget. A batch is the same reads under one request, answered positionally so a
-//! client cannot mismatch answers and questions.
+//! needs the statuses, their authors and the relationships of each one pays a round
+//! trip per shape, and on a mobile connection that is the whole latency budget. A
+//! batch is the same reads under one request, answered in request order and tagged
+//! with the caller's own call ids, so a client can match answers to questions.
 //!
-//! The server is expected to run the calls against the same authenticated account, in
-//! order, and to return one result per call even when some fail — a batch is not
-//! atomic, and pretending otherwise would make one bad cursor discard nine good reads.
+//! The wire schema is the one `nodus-backend` serves: a bare JSON array of
+//! [`BatchCall`]s (`{"id", "method", "params", "after"}`) answered by
+//! `{"results": [{"id", "value", "error"}]}`. A batch is not atomic — one failed call
+//! answers `value: null` and a sentence in `error` while the others still answer.
 
 use serde::{Deserialize, Serialize};
 
-/// The verbs a batch may contain.
+/// What one batch call asks for.
 ///
-/// Deliberately two read verbs and one write: a batch that could post statuses is a
-/// batch that can half-succeed in ways the user cannot see.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// The wire tag is `method` and the arguments are `params`, matching the server's
+/// adjacently tagged enum. Only semantic reads are expressible: a batch that could
+/// post statuses is a batch that can half-succeed in ways the user cannot see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Verb {
-    /// Read.
-    Get,
-    /// Write, with a JSON body.
-    Post,
-    /// Write, with no body.
-    Delete,
-}
-
-impl Verb {
-    /// The wire spelling, which is the HTTP verb itself.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Get => "GET",
-            Self::Post => "POST",
-            Self::Delete => "DELETE",
-        }
-    }
+    /// One account by id.
+    Account {
+        /// Account id.
+        id: String,
+    },
+    /// One status by id, visibility-checked for the caller.
+    Status {
+        /// Status id.
+        id: String,
+    },
+    /// One status's reply context.
+    Context {
+        /// Status id.
+        id: String,
+    },
+    /// One page of a timeline.
+    Timeline {
+        /// Timeline name, e.g. `home`, `local` or `federated`.
+        name: String,
+        /// Newest status id to include, when paging backwards.
+        max_id: Option<String>,
+        /// Maximum statuses to return; the server clamps it.
+        limit: Option<u32>,
+    },
 }
 
 /// One call inside a batch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchCall {
-    /// The verb.
-    pub verb: Verb,
-    /// An absolute path on the instance, e.g. `/api/v1/statuses/01J…`.
-    pub path: String,
-    /// A JSON body for `Post`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub body: Option<serde_json::Value>,
+    /// Caller-chosen id, echoed in the matching [`BatchResult`].
+    pub id: String,
+    /// The method and its parameters, flattened into the call object.
+    #[serde(flatten)]
+    pub call: Verb,
+    /// Ids of earlier calls that must finish first.
+    #[serde(default)]
+    pub after: Vec<String>,
 }
 
 impl BatchCall {
-    /// A read.
+    /// A call with no dependencies.
     #[must_use]
-    pub fn get(path: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, call: Verb) -> Self {
         Self {
-            verb: Verb::Get,
-            path: path.into(),
-            body: None,
+            id: id.into(),
+            call,
+            after: Vec::new(),
         }
     }
 
-    /// A write with a body.
+    /// The same call, run after `id` has finished.
     #[must_use]
-    pub fn post(path: impl Into<String>, body: serde_json::Value) -> Self {
-        Self {
-            verb: Verb::Post,
-            path: path.into(),
-            body: Some(body),
-        }
-    }
-
-    /// A write with no body.
-    #[must_use]
-    pub fn delete(path: impl Into<String>) -> Self {
-        Self {
-            verb: Verb::Delete,
-            path: path.into(),
-            body: None,
-        }
+    pub fn after(mut self, id: impl Into<String>) -> Self {
+        self.after.push(id.into());
+        self
     }
 }
 
 /// One answer, in the order of the [`BatchCall`] that produced it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchResult {
-    /// The status the single call would have answered with.
-    pub status: u16,
-    /// The body, or `null` when the call had none.
-    pub body: serde_json::Value,
+    /// The [`BatchCall::id`] this answers.
+    pub id: String,
+    /// The answer, or `None` when the call failed.
+    pub value: Option<serde_json::Value>,
+    /// Why the call failed, or `None` when it succeeded.
+    pub error: Option<String>,
 }
 
 impl BatchResult {
     /// Whether this call succeeded.
     #[must_use]
     pub const fn is_ok(&self) -> bool {
-        self.status >= 200 && self.status < 300
+        self.error.is_none()
     }
 }
 
@@ -134,33 +132,148 @@ impl BatchResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn call(path: &str) -> BatchCall {
-        BatchCall::get(path)
-    }
+    use serde_json::json;
 
     #[test]
-    fn calls_carry_the_verb_the_builder_names() {
-        assert_eq!(call("/a").verb, Verb::Get);
-        assert_eq!(BatchCall::delete("/b").verb, Verb::Delete);
+    fn batch_calls_match_the_backend_request_schema() {
+        let calls = vec![
+            BatchCall::new(
+                "me",
+                Verb::Account {
+                    id: "01JA".to_owned(),
+                },
+            ),
+            BatchCall::new(
+                "post",
+                Verb::Status {
+                    id: "01JS".to_owned(),
+                },
+            )
+            .after("me"),
+            BatchCall::new(
+                "thread",
+                Verb::Context {
+                    id: "01JS".to_owned(),
+                },
+            ),
+            BatchCall::new(
+                "home",
+                Verb::Timeline {
+                    name: "home".to_owned(),
+                    max_id: Some("01JC".to_owned()),
+                    limit: Some(20),
+                },
+            ),
+        ];
         assert_eq!(
-            BatchCall::post("/c", serde_json::json!({ "x": 1 })).body,
-            Some(serde_json::json!({ "x": 1 }))
+            serde_json::to_value(&calls).expect("json"),
+            json!([
+                { "id": "me", "method": "account", "params": { "id": "01JA" }, "after": [] },
+                {
+                    "id": "post",
+                    "method": "status",
+                    "params": { "id": "01JS" },
+                    "after": ["me"]
+                },
+                {
+                    "id": "thread",
+                    "method": "context",
+                    "params": { "id": "01JS" },
+                    "after": []
+                },
+                {
+                    "id": "home",
+                    "method": "timeline",
+                    "params": { "name": "home", "max_id": "01JC", "limit": 20 },
+                    "after": []
+                }
+            ])
         );
     }
 
     #[test]
-    fn a_read_serialises_without_a_body_field() {
-        let json = serde_json::to_value(call("/a")).expect("json");
-        assert_eq!(json, serde_json::json!({ "verb": "get", "path": "/a" }));
+    fn the_call_shape_the_backend_tests_send_decodes_and_round_trips() {
+        // The shape used by nodus-backend's batch tests: no `after`, and a timeline
+        // with the optional paging arguments omitted.
+        let raw = json!([
+            { "id": "p", "method": "status", "params": { "id": "01JS" } },
+            { "id": "home", "method": "timeline", "params": { "name": "local" } }
+        ]);
+        let calls: Vec<BatchCall> = serde_json::from_value(raw).expect("decode");
+        assert_eq!(
+            calls,
+            vec![
+                BatchCall::new(
+                    "p",
+                    Verb::Status {
+                        id: "01JS".to_owned()
+                    }
+                ),
+                BatchCall::new(
+                    "home",
+                    Verb::Timeline {
+                        name: "local".to_owned(),
+                        max_id: None,
+                        limit: None,
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&calls).expect("json"),
+            json!([
+                { "id": "p", "method": "status", "params": { "id": "01JS" }, "after": [] },
+                {
+                    "id": "home",
+                    "method": "timeline",
+                    "params": { "name": "local", "max_id": null, "limit": null },
+                    "after": []
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_batch_response_matches_the_backend_schema() {
+        let raw = json!({
+            "results": [
+                {
+                    "id": "me",
+                    "value": { "id": "01JA", "username": "lux" },
+                    "error": null
+                },
+                {
+                    "id": "thread",
+                    "value": null,
+                    "error": "context is not implemented in batch yet"
+                }
+            ]
+        });
+        let response: BatchResponse = serde_json::from_value(raw.clone()).expect("decode");
+        assert_eq!(response.results[0].id, "me");
+        assert!(response.results[0].is_ok());
+        assert_eq!(
+            response.results[0].value,
+            Some(json!({ "id": "01JA", "username": "lux" }))
+        );
+        assert_eq!(response.results[1].id, "thread");
+        assert!(!response.results[1].is_ok());
+        assert_eq!(
+            response.results[1].error.as_deref(),
+            Some("context is not implemented in batch yet")
+        );
+        assert_eq!(response.failures(), 1);
+        assert!(!response.all_ok());
+        assert_eq!(serde_json::to_value(&response).expect("json"), raw);
     }
 
     #[test]
     fn a_short_answer_is_readable_as_missing_rather_than_panicking() {
         let response = BatchResponse {
             results: vec![BatchResult {
-                status: 200,
-                body: serde_json::json!([]),
+                id: "me".to_owned(),
+                value: Some(json!([])),
+                error: None,
             }],
         };
         assert!(response.get(0).is_some());
@@ -172,25 +285,29 @@ mod tests {
         let response = BatchResponse {
             results: vec![
                 BatchResult {
-                    status: 200,
-                    body: serde_json::Value::Null,
+                    id: "me".to_owned(),
+                    value: Some(json!([])),
+                    error: None,
                 },
                 BatchResult {
-                    status: 404,
-                    body: serde_json::json!({ "error": "Record not found" }),
+                    id: "missing".to_owned(),
+                    value: None,
+                    error: Some("status not found".to_owned()),
                 },
             ],
         };
         assert_eq!(response.failures(), 1);
         assert!(!response.all_ok());
+        assert!(BatchResponse::default().all_ok());
     }
 
     #[test]
     fn a_batch_round_trips() {
         let response = BatchResponse {
             results: vec![BatchResult {
-                status: 200,
-                body: serde_json::json!({ "id": "01J" }),
+                id: "me".to_owned(),
+                value: Some(json!({ "id": "01J" })),
+                error: None,
             }],
         };
         let json = serde_json::to_string(&response).expect("json");

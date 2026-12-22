@@ -43,7 +43,7 @@ pub use capabilities::{Capabilities, Provider};
 pub use events::{Event, EventKind, Subscription};
 pub use feature::Feature;
 pub use plan::{Need, Plan, Surface, choose};
-pub use state_sync::{StateSyncRequest, StateSyncResponse, SyncEvent, SyncStatus};
+pub use state_sync::{StateSyncRequest, SyncDiff, SyncEvent, SyncRoot, SyncStatus};
 
 /// The header carrying the contract version on every Nodus call.
 pub const CONTRACT_HEADER: &str = "X-Contract-Version";
