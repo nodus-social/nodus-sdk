@@ -78,12 +78,17 @@ impl<T: Transport> MisskeyInstance<T> {
     }
 
     /// POST one JSON call. Misskey has no GET endpoints.
-    async fn call(&self, path: &str, body: Value) -> Result<Value> {
-        let url = self.url(path)?;
-        let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+    ///
+    /// The token travels in the body's `i` field; Misskey rejects a request that
+    /// carries both a bearer header and `i`, and the header alone authenticates nothing.
+    async fn call(&self, path: &str, mut body: Value) -> Result<Value> {
         if !self.token.is_empty() {
-            headers.push(("Authorization".to_owned(), format!("Bearer {}", self.token)));
+            if let Value::Object(ref mut fields) = body {
+                fields.insert("i".to_owned(), Value::String(self.token.clone()));
+            }
         }
+        let url = self.url(path)?;
+        let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
         let request = HttpRequest {
             method: Method::Post,
             url,
@@ -625,6 +630,7 @@ mod tests {
     #[derive(Clone)]
     struct RecordedRequest {
         url: String,
+        headers: Vec<(String, String)>,
         body: Value,
     }
 
@@ -653,8 +659,10 @@ mod tests {
                 .as_deref()
                 .and_then(|bytes| serde_json::from_slice(bytes).ok())
                 .unwrap_or(Value::Null);
+            let url = request.url.to_string();
             self.requests.borrow_mut().push(RecordedRequest {
-                url: request.url.to_string(),
+                url,
+                headers: request.headers,
                 body,
             });
             let response = self
@@ -676,11 +684,21 @@ mod tests {
         MisskeyInstance<MockTransport>,
         Rc<RefCell<Vec<RecordedRequest>>>,
     ) {
+        instance_with_token("token", responses)
+    }
+
+    fn instance_with_token(
+        token: &str,
+        responses: Vec<HttpResponse>,
+    ) -> (
+        MisskeyInstance<MockTransport>,
+        Rc<RefCell<Vec<RecordedRequest>>>,
+    ) {
         let transport = MockTransport::with_responses(responses);
         let requests = Rc::clone(&transport.requests);
         let instance = Instance::parse("https://misskey.example").expect("valid host");
         (
-            MisskeyInstance::with_transport(&instance, "token", transport),
+            MisskeyInstance::with_transport(&instance, token, transport),
             requests,
         )
     }
@@ -700,6 +718,51 @@ mod tests {
             core::task::Poll::Ready(output) => output,
             core::task::Poll::Pending => panic!("the mock transport never pends"),
         }
+    }
+
+    #[test]
+    fn authenticated_calls_put_the_token_in_body_i_and_never_send_authorization() {
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!({ "id": "u1", "username": "alice" })),
+            ok_json(&sample_note("n1")),
+        ]);
+
+        block_on(client.verify_credentials()).expect("verify");
+        block_on(client.status("n1")).expect("status");
+
+        let sent = requests.borrow();
+        assert_eq!(sent[0].url, "https://misskey.example/api/i");
+        assert_eq!(sent[0].body, json!({ "i": "token" }));
+        assert_eq!(sent[1].url, "https://misskey.example/api/notes/show");
+        assert_eq!(sent[1].body, json!({ "noteId": "n1", "i": "token" }));
+        for request in sent.iter() {
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")),
+                "a Misskey request must not carry an Authorization header"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_token_sends_neither_body_i_nor_authorization() {
+        let (client, requests) = instance_with_token(
+            "",
+            vec![ok_json(&json!({ "id": "u1", "username": "alice" }))],
+        );
+
+        block_on(client.verify_credentials()).expect("verify");
+
+        let sent = requests.borrow();
+        assert_eq!(sent[0].body, json!({}));
+        assert!(
+            sent[0]
+                .headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
+        );
     }
 
     #[test]

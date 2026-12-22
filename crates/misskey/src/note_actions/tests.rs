@@ -104,7 +104,7 @@ fn favourite_posts_the_note_id_and_reads_the_note_field() {
         sent.url,
         "https://misskey.example/api/notes/favorites/create"
     );
-    assert_eq!(sent.body, json!({ "noteId": "n1" }));
+    assert_eq!(sent.body, json!({ "noteId": "n1", "i": "token" }));
     // The note's own field wins, even when it disagrees with the verb's intent.
     assert!(!favourited);
 }
@@ -123,7 +123,7 @@ fn unfavourite_deletes_by_note_id_and_trusts_the_verb_when_the_field_is_absent()
         sent.url,
         "https://misskey.example/api/notes/favorites/delete"
     );
-    assert_eq!(sent.body, json!({ "noteId": "n1" }));
+    assert_eq!(sent.body, json!({ "noteId": "n1", "i": "token" }));
     assert!(!favourited);
 }
 
@@ -145,10 +145,10 @@ fn react_posts_the_reaction_then_reads_the_tally_back() {
     );
     assert_eq!(
         requests[0].body,
-        json!({ "noteId": "n1", "reaction": "❤️" })
+        json!({ "noteId": "n1", "reaction": "❤️", "i": "token" })
     );
     assert_eq!(requests[1].url, "https://misskey.example/api/notes/show");
-    assert_eq!(requests[1].body, json!({ "noteId": "n1" }));
+    assert_eq!(requests[1].body, json!({ "noteId": "n1", "i": "token" }));
     assert_eq!(reactions.count("❤️"), 2);
     assert_eq!(reactions.total(), 3);
 }
@@ -167,7 +167,7 @@ fn unreact_deletes_by_note_id_alone_and_reads_the_remaining_tally() {
     );
     assert_eq!(
         requests[0].body,
-        json!({ "noteId": "n1" }),
+        json!({ "noteId": "n1", "i": "token" }),
         "Misskey removes the account's own reaction, so the emoji is not sent"
     );
     assert_eq!(requests[1].url, "https://misskey.example/api/notes/show");
