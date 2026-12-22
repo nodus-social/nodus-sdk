@@ -257,17 +257,12 @@ fn text_html(text: &str, emojis: &[CustomEmoji]) -> String {
 }
 
 fn media(value: &Value) -> Option<MediaAttachment> {
-    let kind = match value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-    {
-        "image" => MediaKind::Image,
-        "video" => MediaKind::Video,
-        "audio" => MediaKind::Audio,
-        "gifv" => MediaKind::Gifv,
-        _ => MediaKind::Unknown,
-    };
+    let kind = media_kind(
+        value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     let properties = value.get("properties");
     Some(MediaAttachment {
         id: string(value, "id")?,
@@ -294,6 +289,21 @@ fn media(value: &Value) -> Option<MediaAttachment> {
         processing_state: None,
         processing_progress: None,
     })
+}
+
+/// Misskey reports a `DriveFile`'s `type` as a MIME type; older fixtures name the
+/// kind directly. Both spellings map to the same attachment kind.
+fn media_kind(raw: &str) -> MediaKind {
+    match raw {
+        "image" => MediaKind::Image,
+        "video" => MediaKind::Video,
+        "audio" => MediaKind::Audio,
+        "gifv" => MediaKind::Gifv,
+        _ if raw.starts_with("image/") => MediaKind::Image,
+        _ if raw.starts_with("video/") => MediaKind::Video,
+        _ if raw.starts_with("audio/") => MediaKind::Audio,
+        _ => MediaKind::Unknown,
+    }
 }
 
 fn poll(value: Value) -> Option<Poll> {
@@ -597,6 +607,58 @@ mod tests {
         assert_eq!(status.media_attachments[0].meta_width, Some(800));
         assert!(status.content.contains("<img class=\"emoji\""));
         assert!(status.content.contains(":blob:"));
+    }
+
+    #[test]
+    fn drive_file_mime_types_map_to_media_kinds() {
+        let note = serde_json::json!({
+            "id": "n1",
+            "createdAt": "2026-11-12T03:00:00.000Z",
+            "text": "mime attachments",
+            "user": { "id": "u1", "username": "alice" },
+            "files": [
+                {
+                    "id": "f1",
+                    "type": "image/png",
+                    "url": "https://misskey.example/f1.png",
+                    "properties": { "width": 800, "height": 600 }
+                },
+                {
+                    "id": "f2",
+                    "type": "video/mp4",
+                    "url": "https://misskey.example/f2.mp4"
+                },
+                {
+                    "id": "f3",
+                    "type": "audio/mpeg",
+                    "url": "https://misskey.example/f3.mp3"
+                },
+                {
+                    "id": "f4",
+                    "type": "application/octet-stream",
+                    "url": "https://misskey.example/f4.bin"
+                }
+            ]
+        });
+
+        let status = status(note).expect("status");
+        let kinds: Vec<MediaKind> = status
+            .media_attachments
+            .iter()
+            .map(|attachment| attachment.kind)
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![
+                MediaKind::Image,
+                MediaKind::Video,
+                MediaKind::Audio,
+                MediaKind::Unknown
+            ]
+        );
+        assert_eq!(status.media_attachments[0].meta_width, Some(800));
+        assert_eq!(status.media_attachments[0].meta_height, Some(600));
     }
 
     #[test]

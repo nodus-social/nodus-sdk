@@ -269,20 +269,22 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
                 "/api/notes/conversation",
                 json!({ "noteId": id, "limit": 40 }),
             )
-            .await
-            .unwrap_or(Value::Array(Vec::new()));
+            .await?;
         let children = self
             .call("/api/notes/children", json!({ "noteId": id, "limit": 40 }))
-            .await
-            .unwrap_or(Value::Array(Vec::new()));
+            .await?;
+        let mut ancestors: Vec<Status> = conversation
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(convert::status)
+            .collect();
+        // `/api/notes/conversation` answers newest first; `Context::ancestors` is
+        // oldest first, matching Mastodon's context endpoint.
+        ancestors.reverse();
         Ok(Context {
-            ancestors: conversation
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(convert::status)
-                .collect(),
+            ancestors,
             descendants: children
                 .as_array()
                 .cloned()
@@ -306,6 +308,7 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
     }
 
     async fn account_lookup(&self, acct: &str) -> Result<Account> {
+        let acct = acct.strip_prefix('@').unwrap_or(acct);
         let (username, host) = acct
             .split_once('@')
             .map_or((acct, None), |(user, host)| (user, Some(host)));
@@ -360,8 +363,11 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
     }
 
     async fn favourites(&self, params: PageParams) -> Result<Page<Status>> {
-        self.page("/api/i/favorites", &params, convert::status)
-            .await
+        self.page("/api/i/favorites", &params, |favorite| {
+            let note = favorite.get("note").cloned();
+            convert::status(note.unwrap_or(favorite))
+        })
+        .await
     }
 
     fn conversations(
@@ -402,13 +408,15 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
     }
 
     async fn mutes(&self, params: PageParams) -> Result<Page<Account>> {
-        self.page("/api/mute/list", &params, |value| convert::account(&value))
-            .await
+        self.page("/api/mute/list", &params, |value| {
+            convert::account(value.get("mutee").unwrap_or(&value))
+        })
+        .await
     }
 
     async fn blocks(&self, params: PageParams) -> Result<Page<Account>> {
         self.page("/api/blocking/list", &params, |value| {
-            convert::account(&value)
+            convert::account(value.get("blockee").unwrap_or(&value))
         })
         .await
     }
@@ -528,9 +536,13 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|tag| {
+                    let name = match tag {
+                        Value::String(name) => name,
+                        tag => tag.get("tag")?.as_str()?.to_owned(),
+                    };
                     Some(Tag {
                         id: None,
-                        name: tag.get("tag")?.as_str()?.trim_start_matches('#').to_owned(),
+                        name: name.trim_start_matches('#').to_owned(),
                         url: String::new(),
                         history: Vec::new(),
                         following: false,
@@ -721,6 +733,7 @@ mod tests {
         HttpResponse {
             status: 204,
             retry_after_s: None,
+            link: None,
             body: Vec::new(),
         }
     }
@@ -784,7 +797,7 @@ mod tests {
         let (client, requests) = instance_with(vec![
             ok_json(&json!([sample_note("n1")])),
             ok_json(&json!([{ "id": "u1", "username": "alice" }])),
-            ok_json(&json!([{ "tag": "#rust" }])),
+            ok_json(&json!(["rust", "fediverse"])),
         ]);
 
         let results = block_on(client.search("rust", false)).expect("search");
@@ -796,7 +809,163 @@ mod tests {
         assert_eq!(sent[2].url, "https://misskey.example/api/hashtags/search");
         assert_eq!(results.statuses.len(), 1);
         assert_eq!(results.accounts[0].acct, "alice");
+        assert_eq!(results.hashtags.len(), 2);
         assert_eq!(results.hashtags[0].name, "rust");
+        assert_eq!(results.hashtags[1].name, "fediverse");
+    }
+
+    #[test]
+    fn search_accepts_hashtag_objects_as_well_as_strings() {
+        let (client, _) = instance_with(vec![
+            ok_json(&json!([])),
+            ok_json(&json!([])),
+            ok_json(&json!([{ "tag": "#rust" }])),
+        ]);
+
+        let results = block_on(client.search("rust", false)).expect("search");
+        assert_eq!(results.hashtags.len(), 1);
+        assert_eq!(results.hashtags[0].name, "rust");
+    }
+
+    #[test]
+    fn favourites_unwraps_note_favorite_records() {
+        let favorites = json!([{
+            "id": "fav1",
+            "createdAt": "2026-11-12T03:05:00.000Z",
+            "note": sample_note("n1")
+        }]);
+        let (client, requests) = instance_with(vec![ok_json(&favorites)]);
+
+        let page = block_on(client.favourites(PageParams::first(5))).expect("favourites");
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "n1");
+        assert_eq!(page.items[0].account.acct, "alice");
+        assert_eq!(
+            requests.borrow()[0].url,
+            "https://misskey.example/api/i/favorites"
+        );
+    }
+
+    #[test]
+    fn mutes_unwraps_mutee_records() {
+        let mutes = json!([{
+            "id": "mute1",
+            "createdAt": "2026-11-12T03:05:00.000Z",
+            "mutee": {
+                "id": "u2",
+                "username": "bob",
+                "host": "remote.test"
+            }
+        }]);
+        let (client, requests) = instance_with(vec![ok_json(&mutes)]);
+
+        let page = block_on(client.mutes(PageParams::first(5))).expect("mutes");
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "u2");
+        assert_eq!(page.items[0].acct, "bob@remote.test");
+        assert_eq!(
+            requests.borrow()[0].url,
+            "https://misskey.example/api/mute/list"
+        );
+    }
+
+    #[test]
+    fn blocks_unwraps_blockee_records() {
+        let blocks = json!([{
+            "id": "block1",
+            "createdAt": "2026-11-12T03:05:00.000Z",
+            "blockee": {
+                "id": "u3",
+                "username": "carol",
+                "host": "remote.test"
+            }
+        }]);
+        let (client, requests) = instance_with(vec![ok_json(&blocks)]);
+
+        let page = block_on(client.blocks(PageParams::first(5))).expect("blocks");
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "u3");
+        assert_eq!(page.items[0].acct, "carol@remote.test");
+        assert_eq!(
+            requests.borrow()[0].url,
+            "https://misskey.example/api/blocking/list"
+        );
+    }
+
+    #[test]
+    fn status_context_orders_ancestors_oldest_first() {
+        let conversation = json!([sample_note("n3"), sample_note("n2"), sample_note("n1")]);
+        let children = json!([sample_note("reply-1")]);
+        let (client, requests) = instance_with(vec![ok_json(&conversation), ok_json(&children)]);
+
+        let context = block_on(client.status_context("focus")).expect("context");
+
+        let ancestor_ids: Vec<&str> = context.ancestors.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ancestor_ids, vec!["n1", "n2", "n3"]);
+        let descendant_ids: Vec<&str> = context.descendants.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(descendant_ids, vec!["reply-1"]);
+        let sent = requests.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].url,
+            "https://misskey.example/api/notes/conversation"
+        );
+        assert_eq!(sent[0].body["noteId"], json!("focus"));
+        assert_eq!(sent[1].url, "https://misskey.example/api/notes/children");
+    }
+
+    #[test]
+    fn status_context_propagates_errors_instead_of_returning_an_empty_context() {
+        let (client, conversation_requests) = instance_with(vec![HttpResponse {
+            status: 401,
+            retry_after_s: None,
+            link: None,
+            body: Vec::new(),
+        }]);
+
+        let error = block_on(client.status_context("focus")).expect_err("unauthorized");
+        assert!(matches!(error, Error::Unauthorized), "got {error:?}");
+        assert_eq!(conversation_requests.borrow().len(), 1);
+
+        let (client, children_requests) = instance_with(vec![
+            ok_json(&json!([])),
+            HttpResponse {
+                status: 429,
+                retry_after_s: None,
+                link: None,
+                body: Vec::new(),
+            },
+        ]);
+
+        let error = block_on(client.status_context("focus")).expect_err("rate limited");
+        assert!(
+            matches!(error, Error::RateLimited { retry_after_s: 300 }),
+            "got {error:?}"
+        );
+        assert_eq!(children_requests.borrow().len(), 2);
+    }
+
+    #[test]
+    fn account_lookup_strips_a_leading_at_sign() {
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!({ "id": "u1", "username": "alice", "host": "remote.test" })),
+            ok_json(&json!({ "id": "u2", "username": "bob" })),
+        ]);
+
+        let remote = block_on(client.account_lookup("@alice@remote.test")).expect("remote");
+        let local = block_on(client.account_lookup("@bob")).expect("local");
+
+        assert_eq!(remote.acct, "alice@remote.test");
+        assert_eq!(local.acct, "bob");
+        let sent = requests.borrow();
+        assert_eq!(sent[0].url, "https://misskey.example/api/users/show");
+        assert_eq!(sent[0].body["username"], json!("alice"));
+        assert_eq!(sent[0].body["host"], json!("remote.test"));
+        assert_eq!(sent[1].body["username"], json!("bob"));
+        assert!(sent[1].body.get("host").is_none());
     }
 
     fn sample_note(id: &str) -> Value {
@@ -973,6 +1142,7 @@ mod tests {
         let (client, _) = instance_with(vec![HttpResponse {
             status: 200,
             retry_after_s: None,
+            link: None,
             body: Vec::new(),
         }]);
 
@@ -984,6 +1154,7 @@ mod tests {
         let (client, _) = instance_with(vec![HttpResponse {
             status: 200,
             retry_after_s: None,
+            link: None,
             body: b"not json".to_vec(),
         }]);
 
