@@ -77,7 +77,7 @@
 //! | `mutes` | yes — `401 GET /api/v1/mutes` (user-scoped, `routes/api.rb`) | yes — `401 POST /api/mute/list` |
 //! | `blocks` | yes — `401 GET /api/v1/blocks` (user-scoped, `routes/api.rb`) | yes — `401 POST /api/blocking/list` |
 //! | `domain_blocks` | yes — `401 GET /api/v1/domain_blocks`, the account's own list; `/api/v1/instance/domain_blocks` is the public instance list, not this | yes — `400 POST /api/i/update` `mutedInstances`: muting an instance is the personal list (settings → mute-block → instance-mute) |
-//! | `sessions` | yes — DECLARED: `/auth/edit` (`registrations#edit`) renders the session list (`views/auth/registrations/_sessions.html.haml`) and `DELETE /settings/sessions/:id` is in `routes/settings.rb`; there is no client API | no — `404 POST /api/i/sessions`; `i/signin-history` is a read-only login log and `i/revoke-token` revokes an app token, neither lists nor revokes a session |
+//! | `sessions` | no — `/auth/edit` (`registrations#edit`) only renders the HTML session list and `DELETE /settings/sessions/:id` is in `routes/settings.rb`; no client API, while `GET /api/v1/auth/sessions` is Nodus's surface | no — `404 POST /api/i/sessions`; `i/signin-history` is a read-only login log and `i/revoke-token` revokes an app token, neither lists nor revokes a session |
 //! | `two_factor` | yes — DECLARED: `/settings/two_factor_authentication_methods` is in `routes/settings.rb` (302 to sign-in), as are the `two_factor_authentication` enrolment routes; no client API | yes — `400 POST /api/i/2fa/register` (plus `i/2fa/done`, `-remove-key`, `-register-key`) |
 //! | `exports` | yes — DECLARED: `/settings/export` and the CSV `/settings/exports/{follows,blocks,mutes,lists,domain_blocks,bookmarks,custom_filters}` routes are in `routes/settings.rb` (302 to sign-in); no client API | yes — `400 POST /api/i/export-notes`, plus `i/export-following`, `-blocking`, `-mute`, `-favorites`, `-user-lists`, `-antennas`, `-clips` |
 //! | `featured_tags` | yes — `404 GET /api/v1/accounts/1/featured_tags` with `{"error":"Record not found"}`, so the route ran and only the account was absent; Nodus publishes the name for `GET|POST /api/v1/featured_tags` and `/suggestions` | no — `POST /api/endpoints` lists no featured-tag route; profile tags are not a Misskey object |
@@ -163,7 +163,7 @@ pub(super) const fn decision(feature: Feature) -> [bool; 3] {
         Feature::Mutes => [false, true, true],
         Feature::Blocks => [false, true, true],
         Feature::DomainBlocks => [false, true, true],
-        Feature::Sessions => [false, true, false],
+        Feature::Sessions => [false, false, false],
         Feature::TwoFactor => [false, true, true],
         Feature::Exports => [false, true, true],
         Feature::FeaturedTags => [false, true, false],

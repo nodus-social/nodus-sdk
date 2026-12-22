@@ -40,6 +40,16 @@
 //! hide a page the server does serve. `admin_protocol` is different: that page is
 //! client-side detection with no server route at all, so it stays `false` everywhere.
 //!
+//! ## An HTML page does not make a client API surface served
+//!
+//! A settings screen that calls a client API is gated on that API existing, not on the
+//! server rendering an HTML page with the same information. Mastodon's `/auth/edit`
+//! renders the account's browser sessions, but the client verbs are Nodus's
+//! `/api/v1/auth/sessions`; Mastodon has no client route to call, so `sessions` is
+//! `false`. Declaring it `true` from the HTML page puts a Settings → Sessions screen in
+//! front of a `404` that [`crate::unsupported::capability_error`] cannot recognise as an
+//! unsupported capability.
+//!
 //! The per-feature evidence, including the status code behind each decision, lives in
 //! the `decision` module, next to the table it justifies.
 //!
@@ -147,7 +157,7 @@ mod tests {
         (Feature::Mutes, false, true, true),
         (Feature::Blocks, false, true, true),
         (Feature::DomainBlocks, false, true, true),
-        (Feature::Sessions, false, true, false),
+        (Feature::Sessions, false, false, false),
         (Feature::TwoFactor, false, true, true),
         (Feature::Exports, false, true, true),
         (Feature::FeaturedTags, false, true, false),
@@ -199,6 +209,28 @@ mod tests {
     fn favourites_is_served_by_mastodon_and_misskey() {
         assert!(active(Provider::Mastodon).contains(Feature::Favourites));
         assert!(active(Provider::Misskey).contains(Feature::Favourites));
+    }
+
+    #[test]
+    fn mastodon_sessions_are_absent_despite_its_html_page() {
+        let mastodon = crate::Capabilities::mastodon();
+        assert!(!mastodon.supports(Feature::Sessions));
+        assert!(!active(Provider::Misskey).contains(Feature::Sessions));
+
+        let error = crate::unsupported::capability_error(
+            &mastodon,
+            Feature::Sessions,
+            "GET /api/v1/auth/sessions",
+            404,
+        )
+        .expect("Mastodon has no client API for sessions");
+        assert!(matches!(
+            error,
+            nodus_client_core::Error::UnsupportedCapability {
+                feature: "sessions",
+                verb: "GET /api/v1/auth/sessions",
+            }
+        ));
     }
 
     #[test]
