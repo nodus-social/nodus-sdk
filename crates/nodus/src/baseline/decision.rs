@@ -34,9 +34,6 @@
 //! | `settings_transfer` | no concept, no route | no — `i/registry/get-all` only stores settings |
 //! | `report_forwarding` | no — forwarding is automatic, no route | yes — `400 POST /api/admin/forward-abuse-user-report` |
 //! | `account_deletion` | no client route | yes — `400 POST /api/i/delete-account` |
-//! | `drive` | no concept, no route | yes — `400 POST /api/drive/files/create` |
-//! | `drive_share` | no concept, no route | yes — `drive/files/create` with `isLink` |
-//! | `drive_attach` | no concept, no route | yes — `400 POST /api/notes/create` `fileIds` |
 //! | `feed_accounts` | no concept, no route | no concept, no route |
 //! | `events` | no concept, no route | no concept, no route |
 //! | `sync_token` | no concept, no route | no concept, no route |
@@ -120,9 +117,6 @@ pub(super) const fn decision(feature: Feature) -> [bool; 3] {
         Feature::SettingsTransfer => [false, false, false],
         Feature::ReportForwarding => [false, false, true],
         Feature::AccountDeletion => [false, false, true],
-        Feature::Drive => [false, false, true],
-        Feature::DriveShare => [false, false, true],
-        Feature::DriveAttach => [false, false, true],
         Feature::FeedAccounts => [false, false, false],
         Feature::Events => [false, false, false],
         Feature::SyncToken => [false, false, false],

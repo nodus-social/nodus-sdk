@@ -62,12 +62,6 @@ pub enum Feature {
     ReportForwarding,
     /// Account deletion from the client.
     AccountDeletion,
-    /// File storage (Misskey Drive).
-    Drive,
-    /// Link-sharing a stored file.
-    DriveShare,
-    /// Attaching a stored file to a post.
-    DriveAttach,
     /// `GET /api/v1/feed/accounts`: recommendations, server-side.
     FeedAccounts,
     /// `POST /api/v1/events`: interaction feedback is accepted.
@@ -180,7 +174,7 @@ impl Feature {
     ///
     /// Stated separately from [`Feature::ALL`] so the two must agree; the assertion
     /// below turns a forgotten row into a compile error rather than a missing bit.
-    pub const COUNT: usize = 76;
+    pub const COUNT: usize = 73;
 
     /// Every capability this build names.
     ///
@@ -209,9 +203,6 @@ impl Feature {
         Self::SettingsTransfer,
         Self::ReportForwarding,
         Self::AccountDeletion,
-        Self::Drive,
-        Self::DriveShare,
-        Self::DriveAttach,
         Self::FeedAccounts,
         Self::Events,
         Self::SyncToken,
