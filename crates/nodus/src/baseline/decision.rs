@@ -42,7 +42,7 @@
 //! | `sync_token` | no concept, no route | no concept, no route |
 //! | `favourites` | yes — `200 GET /api/v1/favourites` | yes — `200 POST /api/i/favorites` |
 //! | `bookmarks` | yes — `200 GET /api/v1/bookmarks` | no — `404 POST /api/i/bookmarks`; `i/favorites` is `favourites` |
-//! | `conversations` | yes — `200 GET /api/v1/conversations` | yes — `200 POST /api/chat/history` (`[]`; the direct-message history) |
+//! | `conversations` | yes — `200 GET /api/v1/conversations` | yes — `200 POST /api/chat/history` (`[]`; Misskey v13 renamed `messaging/*` to `chat/*`, so `chat/history` is the 1:1 direct-message history; probe: nodus-web#9) |
 //! | `lists` | yes — `200 GET /api/v1/lists` | yes — `200 POST /api/users/lists/list` |
 //! | `filters` | yes — `200 GET /api/v2/filters` (and `/api/v1/filters`) | no — `404 POST /api/filters/list`; `mute/list` is user mutes |
 //! | `scheduled_statuses` | yes — `200 GET /api/v1/scheduled_statuses` | no — `404 POST /api/scheduled-statuses`; `notes/drafts/list` is a draft |

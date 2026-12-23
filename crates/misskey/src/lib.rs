@@ -365,7 +365,12 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
         &self,
         _params: PageParams,
     ) -> impl core::future::Future<Output = Result<Page<Conversation>>> {
-        // Direct messages are not a thread object in Misskey's API.
+        // Misskey v13 renamed `messaging/*` to `chat/*`, so `POST /api/chat/history`
+        // is the server's 1:1 direct-message history (nodus-web#9). It answers flat
+        // chat messages keyed by `fromUserId`/`toUserId`, not the `accounts` plus
+        // `last_status` shape `Conversation` needs, and this adapter does not map
+        // them yet: the baseline reports the route as served, and the web surface
+        // treats the unmapped read as unsupported until the mapping lands.
         core::future::ready(Err(Error::Unsupported("the conversations endpoint")))
     }
 

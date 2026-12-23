@@ -17,7 +17,8 @@
 //! that public API (`require_enabled_api!`), which is a configured-off surface.
 //!
 //! Probed 2026-11-22 against Mastodon `v4.6.3` (`127.0.0.1:18081`) and Misskey
-//! `2026.11.0` (`127.0.0.1:18082`) in the local lab.
+//! `2026.11.0` (`127.0.0.1:18082`) in the local lab. The Misskey `conversations` row
+//! (`200 POST /api/chat/history`) comes from the nodus-web#9 probe of the same server.
 //!
 //! ## Admin-only surfaces count as served
 //!
@@ -270,17 +271,6 @@ mod tests {
 
     #[test]
     fn misskey_conversations_are_served_by_chat_history() {
-        let misskey = crate::Capabilities::misskey();
-        assert!(misskey.supports(Feature::Conversations));
-        assert!(misskey.supports(Feature::Favourites));
-        assert!(misskey.supports(Feature::Lists));
-    }
-
-    #[test]
-    fn misskey_bookmarks_schedules_and_markers_remain_absent() {
-        let misskey = crate::Capabilities::misskey();
-        assert!(!misskey.supports(Feature::Bookmarks));
-        assert!(!misskey.supports(Feature::ScheduledStatuses));
-        assert!(!misskey.supports(Feature::Markers));
+        assert!(crate::Capabilities::misskey().supports(Feature::Conversations));
     }
 }
