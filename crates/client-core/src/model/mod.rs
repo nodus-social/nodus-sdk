@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_rows_round_trip_and_empty_rows_are_skipped() {
+    fn metadata_rows_serialise_without_verified_at_and_empty_rows_are_skipped() {
         let account: Account = serde_json::from_str(
             r#"{
                 "id": "1",
@@ -833,15 +833,22 @@ mod tests {
             }"#,
         )
         .expect("valid account");
+        assert_eq!(
+            account.fields[0].verified_at.as_deref(),
+            Some("2026-11-01T00:00:00.000Z")
+        );
 
         let encoded = serde_json::to_value(&account).expect("serialisable account");
         let rows = encoded["fields"].as_array().expect("rows encoded");
-        assert_eq!(rows[0]["verified_at"], "2026-11-01T00:00:00.000Z");
+        assert_eq!(rows[0]["name"], "Website");
+        assert_eq!(rows[0]["value"], "https://alice.test");
+        assert!(rows[0].get("verified_at").is_none());
         assert!(rows[1].get("verified_at").is_none());
-        assert_eq!(
-            serde_json::from_value::<Account>(encoded).expect("round trip"),
-            account
-        );
+
+        let decoded: Account = serde_json::from_value(encoded).expect("round trip");
+        assert_eq!(decoded.fields.len(), 2);
+        assert_eq!(decoded.fields[0].name, "Website");
+        assert_eq!(decoded.fields[0].verified_at, None);
 
         let empty = Account {
             fields: Vec::new(),

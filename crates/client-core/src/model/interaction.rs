@@ -330,8 +330,9 @@ pub struct ProfileUpdate {
     /// with both empty, and refuses with a 422 a list longer than six rows, a blank name
     /// beside a non-blank value, markup, or two names equal once trimmed and lowercased;
     /// the error names the row by its 1-based position. The rows travel in a JSON body
-    /// because the endpoint's form encoding cannot spell a nested list, so a change that
-    /// also uploads an image uses multipart and does not send the rows.
+    /// because the endpoint's form encoding cannot spell a nested list; when the change
+    /// also uploads an image, the multipart upload runs first and the rows follow in a
+    /// second JSON request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<ProfileField>>,
     /// The profile picture, to upload with this change.
@@ -358,10 +359,10 @@ pub struct ProfileField {
     pub value: String,
     /// When the instance last verified that the value is a link the account controls.
     ///
-    /// `null` for a row that was never verified or whose proof lapsed. A write leaves
-    /// this unset: the instance decides verification, so echoing a previously read
-    /// value would send a claim the account cannot make.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `null` for a row that was never verified or whose proof lapsed. The instance
+    /// decides verification, so a client cannot assert it: this member is never
+    /// serialised, even when the row was read from an account that carried its proof.
+    #[serde(default, skip_serializing)]
     pub verified_at: Option<String>,
 }
 

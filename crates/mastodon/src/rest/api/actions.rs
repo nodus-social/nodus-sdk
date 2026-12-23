@@ -27,6 +27,16 @@ struct ProfileCredentials<'a> {
     fields_attributes: &'a [ProfileField],
 }
 
+/// The JSON body a profile change sends for its metadata rows alone.
+///
+/// Used as the follow-up when the same change also uploads an image: multipart cannot
+/// spell a nested row list, so the upload lands first and the rows follow here.
+#[derive(serde::Serialize)]
+struct ProfileFieldRows<'a> {
+    fields: &'a [ProfileField],
+    fields_attributes: &'a [ProfileField],
+}
+
 /// Runs a status verb that answers with the status itself.
 async fn status_verb<T: Transport>(
     client: &RestInstance<T>,
@@ -207,7 +217,6 @@ impl<T: Transport> AccountActions for RestInstance<T> {
         if let Some(header) = &update.header {
             form.push(("header", header.clone()));
         }
-        let upload = update.avatar_image.is_some() || update.header_image.is_some();
         if upload {
             let mut parts: Vec<Part<'_>> = form
                 .iter()
@@ -221,7 +230,25 @@ impl<T: Transport> AccountActions for RestInstance<T> {
             }
             let (boundary, body) = multipart_body(&parts)?;
             let content_type = format!("multipart/form-data; boundary={boundary}");
-            return self.fetch(self.patch_body(url, &content_type, body)).await;
+            let uploaded = self
+                .fetch(self.patch_body(url, &content_type, body))
+                .await?;
+            if let Some(fields) = update.fields.as_deref() {
+                // Multipart cannot spell the nested row list, so the upload lands first
+                // and the rows follow in a second JSON write. The second answer reflects
+                // both changes.
+                let url = self.url("/api/v1/accounts/update_credentials")?;
+                let body = ProfileFieldRows {
+                    fields,
+                    fields_attributes: fields,
+                };
+                let body =
+                    serde_json::to_vec(&body).map_err(|error| Error::Decode(error.to_string()))?;
+                return self
+                    .fetch(self.patch_body(url, "application/json", body))
+                    .await;
+            }
+            return Ok(uploaded);
         }
         self.fetch(self.patch_form(url, &form)).await
     }

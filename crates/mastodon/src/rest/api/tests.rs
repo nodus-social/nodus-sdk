@@ -435,6 +435,76 @@ fn update_profile_sends_six_metadata_rows_in_order() {
 }
 
 #[test]
+fn update_profile_sends_upload_and_metadata_rows_in_two_requests() {
+    let (instance, requests) = instance_with(vec![
+        ok_json(MINIMAL_ACCOUNT_JSON),
+        ok_json(MINIMAL_ACCOUNT_JSON),
+    ]);
+    let update = ProfileUpdate::new()
+        .display_name("Alice")
+        .avatar_image(ProfileImage::new(b"avatar-bytes", "image/png"))
+        .fields(vec![
+            ProfileField::new("Website", "https://alice.test")
+                .verified_at("2026-11-01T00:00:00.000Z"),
+        ]);
+
+    block_on(instance.update_profile(&update)).expect("update_profile");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded.len(), 2, "upload and rows need two PATCH requests");
+    for request in recorded.iter() {
+        assert_eq!(request.method, "PATCH");
+        assert_eq!(
+            request.url,
+            "https://mastodon.example/api/v1/accounts/update_credentials"
+        );
+    }
+    let content_type = recorded[0]
+        .header("content-type")
+        .expect("multipart content type");
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+    let upload_body = String::from_utf8_lossy(recorded[0].body.as_deref().unwrap_or_default());
+    assert!(upload_body.contains("name=\"display_name\""));
+    assert!(upload_body.contains("avatar-bytes"));
+    assert!(!upload_body.contains("Website"));
+
+    let body = request_json(&recorded[1]);
+    let rows = body["fields"].as_array().expect("fields array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "Website");
+    assert_eq!(rows[0]["value"], "https://alice.test");
+    assert!(
+        rows[0].get("verified_at").is_none(),
+        "verified_at must not be echoed in a write: {body}"
+    );
+    assert_eq!(body["fields_attributes"], body["fields"]);
+    assert!(body.get("display_name").is_none());
+}
+
+#[test]
+fn update_profile_json_omits_verified_at_from_metadata_rows() {
+    let (instance, requests) = instance_with(vec![ok_json(MINIMAL_ACCOUNT_JSON)]);
+    let update = ProfileUpdate::new().fields(vec![
+        ProfileField::new("Website", "https://alice.test").verified_at("2026-11-01T00:00:00.000Z"),
+    ]);
+
+    block_on(instance.update_profile(&update)).expect("update_profile");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded.len(), 1);
+    let body = request_json(&recorded[0]);
+    for key in ["fields", "fields_attributes"] {
+        let rows = body[key].as_array().expect("rows array");
+        assert_eq!(rows[0]["name"], "Website");
+        assert_eq!(rows[0]["value"], "https://alice.test");
+        assert!(
+            rows[0].get("verified_at").is_none(),
+            "{key} must not echo verified_at: {body}"
+        );
+    }
+}
+
+#[test]
 fn edit_status_sends_all_draft_fields_and_clears_cw_and_sensitive() {
     let (instance, requests) = instance_with(vec![
         ok_json(MINIMAL_STATUS_JSON),
