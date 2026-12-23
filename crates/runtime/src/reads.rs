@@ -101,7 +101,7 @@ pub enum Answer {
     /// A status's context.
     Context(Box<Context>),
     /// One account.
-    Account(Account),
+    Account(Box<Account>),
     /// A page of accounts (an account's followers, the directory, mutes, blocks).
     Accounts(Vec<Account>),
     /// A page of conversations.
@@ -212,7 +212,7 @@ pub trait Reads {
             }
             Want::Status { id } => Answer::Status(Box::new(self.status(id).await?)),
             Want::Context { id } => Answer::Context(Box::new(self.context(id).await?)),
-            Want::Account { id } => Answer::Account(self.account(id).await?),
+            Want::Account { id } => Answer::Account(Box::new(self.account(id).await?)),
             Want::AccountStatuses { id, params } => {
                 Answer::Statuses(Box::new(self.account_statuses(id, params.clone()).await?))
             }

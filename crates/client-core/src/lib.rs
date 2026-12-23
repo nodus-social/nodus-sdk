@@ -82,7 +82,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// The web client registers its own application (dynamic registration) and
 /// keeps the client id in browser storage; the sync worker reuses whatever was
 /// registered for the instance it is talking to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written so [`Self::client_secret`] cannot leak into a log line.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppRegistration {
     /// Public client id.
     pub client_id: String,
@@ -90,6 +92,20 @@ pub struct AppRegistration {
     pub client_secret: Option<String>,
     /// Redirect URI this app was registered with.
     pub redirect_uri: String,
+}
+
+impl core::fmt::Debug for AppRegistration {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("AppRegistration")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
 }
 
 /// An instance this client can talk to.
@@ -144,6 +160,20 @@ fn is_loopback(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_the_app_registration_client_secret() {
+        let registration = AppRegistration {
+            client_id: "client-id".to_owned(),
+            client_secret: Some("super-secret-client-secret".to_owned()),
+            redirect_uri: "https://app.example/callback".to_owned(),
+        };
+        let rendered = format!("{registration:?}");
+        assert!(!rendered.contains("super-secret-client-secret"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("client-id"));
+        assert!(rendered.contains("https://app.example/callback"));
+    }
 
     #[test]
     fn instance_parse_accepts_https_and_loopback_http() {

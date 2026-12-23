@@ -467,6 +467,19 @@ mod tests {
     }
 
     #[test]
+    fn debug_redacts_the_new_scanner_secret() {
+        let scanner = NewScanner {
+            secret: Some("super-secret-scanner-secret".to_owned()),
+            ..NewScanner::new("clip", ScannerKind::Video, "https://scan.example")
+        };
+        let rendered = format!("{scanner:?}");
+        assert!(!rendered.contains("super-secret-scanner-secret"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("clip"));
+        assert!(rendered.contains("https://scan.example"));
+    }
+
+    #[test]
     fn a_flag_defaults_to_unjudged() {
         let flag: ScanFlag = serde_json::from_value(serde_json::json!({
             "id": "f1",
@@ -962,7 +975,9 @@ pub struct Scanner {
 ///
 /// There is no `id` and no manifest: those come back from the server, and a create that
 /// carried them would be claiming a service had answered before it was ever asked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written so [`Self::secret`] cannot leak into a log line.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewScanner {
     pub name: String,
     pub kind: ScannerKind,
@@ -978,6 +993,21 @@ pub struct NewScanner {
     pub asset_id: Option<String>,
     #[serde(default = "scanner_default_timeout_ms")]
     pub timeout_ms: i32,
+}
+
+impl core::fmt::Debug for NewScanner {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("NewScanner")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("endpoint", &self.endpoint)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("enabled", &self.enabled)
+            .field("asset_id", &self.asset_id)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 impl NewScanner {
