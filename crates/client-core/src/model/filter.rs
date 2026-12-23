@@ -15,6 +15,12 @@ pub enum FilterContext {
     Public,
     Thread,
     Account,
+    /// A context a newer instance added, e.g. one this client does not render yet.
+    ///
+    /// Kept rather than rejected: `/api/v2/filters` lists every context of every filter in
+    /// one array, so one unfamiliar name would fail the whole filter list.
+    #[serde(other)]
+    Unknown,
 }
 
 impl FilterContext {
@@ -35,6 +41,8 @@ impl FilterContext {
             Self::Public => "public",
             Self::Thread => "thread",
             Self::Account => "account",
+            // Never sent back: the server chose it, we only failed to recognise it.
+            Self::Unknown => "unknown",
         }
     }
 
@@ -46,6 +54,7 @@ impl FilterContext {
             Self::Public => "Public timelines",
             Self::Thread => "Conversations",
             Self::Account => "Profiles",
+            Self::Unknown => "Other",
         }
     }
 }
@@ -65,6 +74,17 @@ pub enum FilterAction {
     Warn,
     /// Drop the post entirely.
     Hide,
+    /// Mastodon 4.4's spelling for "blur the media and hide the text until clicked".
+    ///
+    /// It is the stronger half of `warn` — the post is there, behind a click — so it
+    /// renders as a warning rather than being dropped like `hide`.
+    Blur,
+    /// An action a newer instance added.
+    ///
+    /// Read as a warning: `warn` is the API's own default, and hiding a post this client
+    /// does not understand would silently delete content the reader never filtered out.
+    #[serde(other)]
+    Unknown,
 }
 
 impl FilterAction {
@@ -73,6 +93,9 @@ impl FilterAction {
         match self {
             Self::Warn => "warn",
             Self::Hide => "hide",
+            Self::Blur => "blur",
+            // Never sent back: the server chose it, we only failed to recognise it.
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -389,6 +412,46 @@ mod tests {
                 .irreversible
         );
     }
+
+    #[test]
+    fn mastodon_44_blur_reads_as_a_warning() {
+        // 4.4 added `blur`, which the client had never heard of; the filter list must
+        // still decode and the post must stay visible behind its warning.
+        let filter: Filter = serde_json::from_str(
+            r#"{"id":"4","title":"Spoilers","context":["home"],"filter_action":"blur","keywords":[{"id":"k","keyword":"spoiler"}]}"#,
+        )
+        .expect("a blur filter is a legal payload");
+        assert_eq!(filter.filter_action, FilterAction::Blur);
+        assert_eq!(FilterAction::Blur.as_str(), "blur");
+        assert_eq!(
+            judge(
+                std::slice::from_ref(&filter),
+                "a spoiler",
+                FilterContext::Home
+            ),
+            Verdict::Warn("Spoilers".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_unfamiliar_action_or_context_does_not_fail_the_filter_list() {
+        // An instance may add a context or action before this client knows it; neither
+        // may take the rest of `/api/v2/filters` down with it.
+        let filter: Filter = serde_json::from_str(
+            r#"{"id":"5","title":"Future","context":["home","carrier_pigeon"],"filter_action":"quarantine","keywords":[]}"#,
+        )
+        .expect("unknown names are a legal payload");
+        assert_eq!(
+            filter.context,
+            vec![FilterContext::Home, FilterContext::Unknown]
+        );
+        assert!(filter.applies_to(FilterContext::Home));
+        // The context this client never asks about is the only one the filter does not
+        // claim, so an unfamiliar name widens nothing the reader sees.
+        assert!(!filter.applies_to(FilterContext::Public));
+        assert_eq!(filter.filter_action, FilterAction::Unknown);
+        assert_eq!(FilterContext::Unknown.as_str(), "unknown");
+    }
 }
 
 /// What the saved filters say about one post.
@@ -421,7 +484,7 @@ pub fn judge(filters: &[Filter], text: &str, context: FilterContext) -> Verdict 
         }
         match filter.filter_action {
             FilterAction::Hide => return Verdict::Hidden,
-            FilterAction::Warn => {
+            FilterAction::Warn | FilterAction::Blur | FilterAction::Unknown => {
                 warned.get_or_insert_with(|| filter.title.clone());
             }
         }

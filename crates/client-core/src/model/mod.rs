@@ -248,7 +248,7 @@ pub struct Emoji {
 pub use Emoji as CustomEmoji;
 
 /// Reply/visibility level of a status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
     /// Visible to everyone.
@@ -262,6 +262,24 @@ pub enum Visibility {
 }
 
 impl Visibility {
+    /// The visibility a wire spelling names, or `None` when it is one this client does
+    /// not know.
+    ///
+    /// Pleroma, Akkoma and `GoToSocial` send spellings Mastodon does not: `local` is a post
+    /// shown to its own instance but not federated (Mastodon's `unlisted`), and
+    /// `mutuals_only` is followers-only (Mastodon's `private`). Both map onto the level
+    /// with the same reach. A caller that has a key to name decides whether an unknown
+    /// spelling is worth a warning.
+    fn from_wire(spelling: &str) -> Option<Self> {
+        match spelling {
+            "public" => Some(Self::Public),
+            "unlisted" | "local" => Some(Self::Unlisted),
+            "private" | "mutuals_only" => Some(Self::Private),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+
     /// The wire spelling Mastodon's form endpoints expect.
     ///
     /// Kept next to the enum so a form post and a JSON body cannot disagree about
@@ -274,6 +292,25 @@ impl Visibility {
             Self::Private => "private",
             Self::Direct => "direct",
         }
+    }
+}
+
+/// Reads a status's visibility without letting one unfamiliar spelling fail the page.
+///
+/// A timeline page is decoded as a whole, so a single post from a Pleroma or `GoToSocial`
+/// account carrying `local` or `mutuals_only` — or a spelling a newer server adds — would
+/// otherwise blank out every post beside it. Unknown and `null` read as public, the same
+/// fallback `preferences` uses for an unrecognised value.
+impl<'de> Deserialize<'de> for Visibility {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<String>::deserialize(deserializer)?;
+        Ok(value
+            .as_deref()
+            .and_then(Self::from_wire)
+            .unwrap_or(Self::Public))
     }
 }
 
@@ -783,6 +820,48 @@ mod tests {
         assert_eq!(status.account.acct, "alice");
         assert!(!status.favourited);
         assert_eq!(status.emojis, Vec::new());
+    }
+
+    #[test]
+    fn a_pleroma_or_gotosocial_visibility_does_not_fail_the_timeline() {
+        // One post from a non-Mastodon instance must not blank out the page it arrived
+        // in: `local` is Akkoma/Pleroma's instance-only post, `mutuals_only` is
+        // GoToSocial's followers-only one, and an unfamiliar spelling falls back to
+        // public the way an unrecognised preference value does.
+        let cases = [
+            ("public", Visibility::Public),
+            ("unlisted", Visibility::Unlisted),
+            ("private", Visibility::Private),
+            ("direct", Visibility::Direct),
+            ("local", Visibility::Unlisted),
+            ("mutuals_only", Visibility::Private),
+            ("subscribers_only", Visibility::Public),
+            ("", Visibility::Public),
+        ];
+        for (raw, expected) in cases {
+            let parsed: Visibility =
+                serde_json::from_str(&format!("\"{raw}\"")).expect("visibility spelling");
+            assert_eq!(parsed, expected, "parsing {raw:?}");
+        }
+        let null: Visibility = serde_json::from_str("null").expect("null visibility");
+        assert_eq!(null, Visibility::Public);
+    }
+
+    #[test]
+    fn a_status_with_a_foreign_visibility_still_decodes_into_the_four_known_levels() {
+        let json = r#"{
+            "id": "111",
+            "created_at": "2026-11-06T21:00:00.000Z",
+            "visibility": "mutuals_only",
+            "account": {"id": "1", "acct": "bob@gotosocial.test"}
+        }"#;
+
+        let status: Status = serde_json::from_str(json).expect("foreign visibility decodes");
+        assert_eq!(status.visibility, Visibility::Private);
+        // Serialisation keeps the four Mastodon spellings, so a cached or re-sent post
+        // never carries a name the server does not accept.
+        let encoded = serde_json::to_value(&status).expect("serialisable status");
+        assert_eq!(encoded["visibility"], "private");
     }
 
     #[test]

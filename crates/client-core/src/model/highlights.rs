@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// A tag the account has put on its profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeaturedTag {
+    /// Absent on `GET /api/v1/featured_tags/suggestions`: that endpoint answers with bare
+    /// `Tag` objects, not a saved featured tag, and a suggestion carries no id because it
+    /// is not yet part of the account's set.
+    #[serde(default)]
     pub id: String,
     /// Without the leading `#`.
     pub name: String,
@@ -48,6 +52,18 @@ mod tests {
             last_status_at: None,
         };
         assert_eq!(tag.hashtag(), "#rust");
+    }
+
+    #[test]
+    fn a_featured_tag_suggestion_without_an_id_still_parses() {
+        // `/api/v1/featured_tags/suggestions` answers with bare `Tag` objects: no id, and
+        // no counts. One missing id must not fail the whole suggestion list.
+        let tag: FeaturedTag =
+            serde_json::from_str(r#"{"name":"rust","url":"https://host/tags/rust","history":[]}"#)
+                .expect("a suggestion without an id is a legal payload");
+        assert_eq!(tag.id, String::new());
+        assert_eq!(tag.hashtag(), "#rust");
+        assert_eq!(tag.statuses_count, None);
     }
 
     #[test]

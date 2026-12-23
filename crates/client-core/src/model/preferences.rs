@@ -61,7 +61,11 @@ impl<'de> Deserialize<'de> for QuotePolicy {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
+        // The server spells an unset policy as an explicit `null`, which
+        // `String::deserialize` rejects; a null is the default, not a decode failure.
+        let Some(value) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::default());
+        };
         Ok(value.parse().unwrap_or_else(|_| {
             warn_unknown("posting:default:quote_policy", &value);
             Self::default()
@@ -110,7 +114,10 @@ impl<'de> Deserialize<'de> for ExpandMedia {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
+        // Same as [`QuotePolicy`]: an unset media preference arrives as `null`.
+        let Some(value) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::default());
+        };
         Ok(value.parse().unwrap_or_else(|_| {
             warn_unknown("reading:expand:media", &value);
             Self::default()
@@ -193,16 +200,13 @@ where
     D: Deserializer<'de>,
 {
     let value = Option::<String>::deserialize(deserializer)?;
-    Ok(match value.as_deref() {
-        Some("public") | None => Visibility::Public,
-        Some("unlisted") => Visibility::Unlisted,
-        Some("private") => Visibility::Private,
-        Some("direct") => Visibility::Direct,
-        Some(other) => {
-            warn_unknown("posting:default:visibility", other);
-            Visibility::Public
-        }
-    })
+    let Some(spelling) = value.as_deref() else {
+        return Ok(Visibility::Public);
+    };
+    Ok(Visibility::from_wire(spelling).unwrap_or_else(|| {
+        warn_unknown("posting:default:visibility", spelling);
+        Visibility::Public
+    }))
 }
 
 /// Says why a value was ignored; there is no logging dependency in this crate.

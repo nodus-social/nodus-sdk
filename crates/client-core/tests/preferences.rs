@@ -38,6 +38,22 @@ fn an_unknown_enum_value_reads_as_the_server_default_instead_of_failing() {
 }
 
 #[test]
+fn explicit_nulls_in_the_enum_keys_read_as_the_server_default() {
+    // The server spells an unset preference out as `null` rather than omitting the key;
+    // `String::deserialize` rejected that and failed the whole settings read.
+    let body = r#"{"posting:default:visibility":null,"posting:default:sensitive":false,"posting:default:language":null,"posting:default:quote_policy":null,"reading:expand:media":null,"reading:expand:spoilers":false,"reading:autoplay:gifs":false,"notification:email":false,"notification:report":false}"#;
+
+    let preferences: Preferences =
+        serde_json::from_str(body).expect("null enum values must not fail the read");
+    assert_eq!(preferences.posting_default_visibility, Visibility::Public);
+    assert_eq!(
+        preferences.posting_default_quote_policy,
+        QuotePolicy::Public
+    );
+    assert_eq!(preferences.reading_expand_media, ExpandMedia::Default);
+}
+
+#[test]
 fn the_patch_encodes_only_the_keys_that_differ() {
     let current = Preferences::default();
     let mut desired = current.clone();

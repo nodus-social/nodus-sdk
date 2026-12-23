@@ -13,10 +13,24 @@ pub struct ScheduledParams {
     pub sensitive: Option<bool>,
     #[serde(default)]
     pub spoiler_text: Option<String>,
-    #[serde(default)]
+    /// Explicitly `null` on a scheduled post with no media attached, so a null is an
+    /// empty list rather than a decode failure.
+    #[serde(default, deserialize_with = "list_or_null")]
     pub media_ids: Vec<String>,
     #[serde(default)]
     pub in_reply_to_id: Option<String>,
+}
+
+/// Reads a list the instance may send as an explicit `null`.
+///
+/// The scheduled-status endpoint spells out `"media_ids": null` when nothing is
+/// attached, and serde's `default` covers an absent key, not a null one.
+fn list_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let list = Option::<Vec<String>>::deserialize(deserializer)?;
+    Ok(list.unwrap_or_default())
 }
 
 /// A post the instance will publish later.
@@ -56,6 +70,18 @@ mod tests {
             },
         };
         assert_eq!(scheduled.summary(), "first line");
+    }
+
+    #[test]
+    fn a_scheduled_status_with_null_media_ids_still_parses() {
+        // `GET /api/v1/scheduled_statuses` sends an explicit null when the post has no
+        // attachment; that is an empty list, not a malformed payload.
+        let scheduled: ScheduledStatus = serde_json::from_str(
+            r#"{"id":"3","scheduled_at":"2026-11-08T09:00:00.000Z","params":{"text":"later","media_ids":null}}"#,
+        )
+        .expect("null media_ids is a legal payload");
+        assert_eq!(scheduled.params.media_ids, Vec::<String>::new());
+        assert_eq!(scheduled.params.text, "later");
     }
 
     #[test]
