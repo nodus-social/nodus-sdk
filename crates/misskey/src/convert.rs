@@ -83,6 +83,7 @@ pub fn account(value: &Value) -> Option<Account> {
             })
             .unwrap_or_default(),
         fields: profile_fields(value),
+        emojis,
     })
 }
 
@@ -153,6 +154,7 @@ pub fn status(value: Value) -> Option<Status> {
         reblogged: false,
         bookmarked: boolean(&value, "isFavorited"),
         reblog: renote.map(Box::new),
+        quote: None,
         in_reply_to_id: string(&value, "replyId"),
         emojis,
         url: value.get("url").and_then(Value::as_str).map(str::to_owned),
@@ -607,6 +609,7 @@ mod tests {
         assert_eq!(status.media_attachments[0].meta_width, Some(800));
         assert!(status.content.contains("<img class=\"emoji\""));
         assert!(status.content.contains(":blob:"));
+        assert!(status.quote.is_none());
     }
 
     #[test]
@@ -669,6 +672,32 @@ mod tests {
             "host": null
         });
         assert_eq!(account(&user).expect("account").acct, "alice");
+    }
+
+    #[test]
+    fn account_emojis_map_from_the_user_emoji_map() {
+        // Misskey reports a user's custom emoji as one shortcode -> URL object; the
+        // account entity carries the same set so a display name can render them.
+        let user = serde_json::json!({
+            "id": "u1",
+            "username": "alice",
+            "name": ":blob: Alice",
+            "emojis": {
+                "blob": "https://misskey.example/blob.png",
+                "cat": "https://misskey.example/cat.png"
+            }
+        });
+
+        let account = account(&user).expect("account");
+
+        let blob = account
+            .emojis
+            .iter()
+            .find(|emoji| emoji.shortcode == "blob")
+            .expect("blob emoji");
+        assert_eq!(blob.url, "https://misskey.example/blob.png");
+        assert_eq!(blob.static_url, None);
+        assert!(account.emojis.iter().any(|emoji| emoji.shortcode == "cat"));
     }
 
     #[test]

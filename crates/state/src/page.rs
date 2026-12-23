@@ -196,6 +196,7 @@ mod tests {
             moved_to: None,
             also_known_as: Vec::new(),
             fields: Vec::new(),
+            emojis: Vec::new(),
         }
     }
 
@@ -213,6 +214,7 @@ mod tests {
             reblogged: false,
             bookmarked: false,
             reblog: None,
+            quote: None,
             in_reply_to_id: None,
             emojis: Vec::new(),
             url: None,

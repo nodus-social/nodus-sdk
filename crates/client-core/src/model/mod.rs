@@ -184,6 +184,14 @@ pub struct Actor {
     /// the account does not invent a member the instance never sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<ProfileField>,
+    /// Custom emoji the account uses in its display name and bio.
+    ///
+    /// Mastodon reports these on the account entity as `emojis`; an instance that
+    /// omits the key and an account with none both decode to an empty list. Empty
+    /// lists are skipped when serialising, so a client that reposts the account does
+    /// not invent a member the instance never sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emojis: Vec<CustomEmoji>,
 }
 
 impl Actor {
@@ -356,6 +364,13 @@ pub struct Post {
     /// The status this one boosts.
     #[serde(default)]
     pub reblog: Option<Box<Status>>,
+    /// The status this one quotes, when it quotes one.
+    ///
+    /// Nodus publishes the quoted status under `quote` as a nested status object; a
+    /// plain Mastodon status carries no such member. Absent and `null` both decode to
+    /// `None`, and the member is omitted when serialising an unquoted status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<Box<Status>>,
     /// The status this one replies to.
     #[serde(default)]
     pub in_reply_to_id: Option<String>,
@@ -1031,5 +1046,120 @@ mod tests {
             serde_json::from_value::<Account>(encoded).expect("round trip"),
             account
         );
+    }
+
+    #[test]
+    fn an_account_decodes_and_round_trips_custom_emojis() {
+        // Nodus emits Mastodon's account emoji list. `visible_in_picker` is an extra
+        // member the renderer does not need, so an account carrying it still decodes
+        // rather than failing the whole profile.
+        let json = r#"{
+            "id": "1",
+            "acct": "alice",
+            "emojis": [
+                {
+                    "shortcode": "blob",
+                    "url": "https://host/emoji/blob.png",
+                    "static_url": "https://host/emoji/blob_static.png",
+                    "visible_in_picker": true
+                },
+                {
+                    "shortcode": "cat",
+                    "url": "https://host/emoji/cat.png",
+                    "static_url": null
+                }
+            ]
+        }"#;
+
+        let account: Account = serde_json::from_str(json).expect("valid account");
+
+        assert_eq!(account.emojis.len(), 2);
+        assert_eq!(account.emojis[0].shortcode, "blob");
+        assert_eq!(account.emojis[0].url, "https://host/emoji/blob.png");
+        assert_eq!(
+            account.emojis[0].static_url.as_deref(),
+            Some("https://host/emoji/blob_static.png")
+        );
+        assert_eq!(account.emojis[1].static_url, None);
+
+        let encoded = serde_json::to_value(&account).expect("serialisable account");
+        assert_eq!(encoded["emojis"][0]["shortcode"], "blob");
+        assert_eq!(
+            encoded["emojis"][0]["static_url"],
+            "https://host/emoji/blob_static.png"
+        );
+        let decoded: Account = serde_json::from_value(encoded).expect("round trip");
+        assert_eq!(decoded, account);
+    }
+
+    #[test]
+    fn an_account_without_emojis_decodes_an_empty_list_and_omits_it_when_serialised() {
+        let account: Account =
+            serde_json::from_str(r#"{"id": "1", "acct": "alice"}"#).expect("valid account");
+
+        assert_eq!(account.emojis, Vec::new());
+        let encoded = serde_json::to_value(&account).expect("serialisable account");
+        assert!(encoded.get("emojis").is_none());
+    }
+
+    #[test]
+    fn a_status_decodes_and_round_trips_a_nested_quote() {
+        let json = r#"{
+            "id": "120",
+            "created_at": "2026-11-07T00:00:00.000Z",
+            "content": "<p>quoting</p>",
+            "visibility": "public",
+            "account": {"id": "1", "acct": "alice"},
+            "quote": {
+                "id": "119",
+                "created_at": "2026-11-06T00:00:00.000Z",
+                "content": "<p>quoted</p>",
+                "visibility": "public",
+                "account": {"id": "2", "acct": "bob"}
+            }
+        }"#;
+
+        let status: Status = serde_json::from_str(json).expect("valid quoted status");
+        let quote = status.quote.as_deref().expect("quote");
+        assert_eq!(quote.id, "119");
+        assert_eq!(quote.account.acct, "bob");
+        assert_eq!(quote.quote, None);
+
+        let encoded = serde_json::to_value(&status).expect("serialisable status");
+        assert_eq!(encoded["quote"]["id"], "119");
+        assert!(
+            encoded["quote"].get("quote").is_none(),
+            "an unquoted nested status must omit quote, got: {encoded}"
+        );
+        let decoded: Status = serde_json::from_value(encoded).expect("round trip");
+        assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn a_status_without_a_quote_decodes_none_and_omits_the_member() {
+        // Mastodon sends no `quote` member on ordinary statuses; nodus may spell it
+        // `null`. Both mean "not a quote", and serialising a plain status must not
+        // invent one.
+        let json = r#"{
+            "id": "121",
+            "created_at": "2026-11-07T00:00:00.000Z",
+            "visibility": "public",
+            "account": {"id": "1", "acct": "alice"},
+            "quote": null
+        }"#;
+
+        let status: Status = serde_json::from_str(json).expect("valid status");
+        assert_eq!(status.quote, None);
+        let encoded = serde_json::to_value(&status).expect("serialisable status");
+        assert!(encoded.get("quote").is_none());
+
+        let missing = r#"{
+            "id": "122",
+            "created_at": "2026-11-07T00:00:00.000Z",
+            "visibility": "public",
+            "account": {"id": "1", "acct": "alice"}
+        }"#;
+        let status: Status = serde_json::from_str(missing).expect("valid status");
+        assert_eq!(status.quote, None);
     }
 }
