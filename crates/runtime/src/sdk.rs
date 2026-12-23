@@ -171,6 +171,25 @@ where
         });
     }
 
+    /// Merges live notifications into the stored page, newest first.
+    ///
+    /// The batch is walked back to front so the first item listed stays at the front
+    /// of the page; an id already held is replaced in place rather than duplicated.
+    fn merge_notifications(&self, items: Vec<Notification>) {
+        self.state.pages.update(|pages| {
+            if let Some(entry) = pages.get_mut(&PageKind::Notifications) {
+                if let PageItems::Notifications(held) = &mut entry.items {
+                    for item in items.into_iter().rev() {
+                        match held.iter().position(|known| known.id == item.id) {
+                            Some(slot) => held[slot] = item,
+                            None => held.insert(0, item),
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Upserts statuses along with every embedded author account (including boosted authors).
     fn upsert_entities(&self, statuses: Vec<Status>, mut accounts: Vec<Account>) {
         for status in &statuses {
@@ -225,13 +244,26 @@ where
     }
 
     /// Removes a deleted status from the entity store, timelines, and non-timeline pages.
+    ///
+    /// A boost wrapper embeds the boosted status, so it goes too: keeping the wrapper
+    /// would leave the deleted post's content visible on a timeline that held it only
+    /// as a boost.
     fn remove_status(&self, id: &str) {
+        let mut removed = vec![id.to_owned()];
         self.state.statuses.update(|held| {
-            held.remove(id);
+            held.retain(|held_id, status| {
+                if !references_status(status, id) {
+                    return true;
+                }
+                if held_id.as_str() != id {
+                    removed.push(held_id.clone());
+                }
+                false
+            });
         });
         self.state.timelines.update(|pages| {
             for page in pages.values_mut() {
-                page.status_ids.retain(|held| held != id);
+                page.status_ids.retain(|held| !removed.contains(held));
             }
         });
         self.state.pages.update(|pages| {
@@ -311,6 +343,7 @@ where
                 self.state.session.set(None);
             }
             Command::ConversationsUpserted { items } => self.merge_conversations(items),
+            Command::NotificationsUpserted { items } => self.merge_notifications(items),
 
             Command::PageAccountDropped { kind, account } => self.drop_account(&kind, &account),
 
@@ -371,6 +404,11 @@ fn push_status_accounts(status: &Status, accounts: &mut Vec<Account>) {
     if let Some(reblog) = &status.reblog {
         push_status_accounts(reblog, accounts);
     }
+}
+
+/// Whether `status` is `id` or a boost wrapper around `id`.
+fn references_status(status: &Status, id: &str) -> bool {
+    status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
 }
 
 impl<I, D, P, C> Sdk<I, D, P, C>
@@ -561,13 +599,19 @@ where
                 true
             }
             StreamEvent::Delete(id) => {
-                let known = self.read_status(id).is_some();
+                let known = self
+                    .state
+                    .statuses
+                    .with(|held| held.values().any(|status| references_status(status, id)));
                 self.dispatch(Command::StatusRemoved(id.clone()));
                 known
             }
             StreamEvent::Notification(note) => {
                 let statuses = note.status.iter().cloned().collect();
                 self.upsert_entities(statuses, vec![note.account.clone()]);
+                self.dispatch(Command::NotificationsUpserted {
+                    items: vec![(**note).clone()],
+                });
                 true
             }
             StreamEvent::Conversation(thread) => {

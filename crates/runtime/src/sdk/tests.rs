@@ -628,6 +628,85 @@ fn a_delete_event_leaves_no_hole_in_a_page() {
     );
 }
 
+/// A boost wrapper embeds the deleted post, so the wrapper goes too.
+#[test]
+fn a_delete_event_prunes_boost_wrappers_of_the_deleted_post() {
+    use nodus_state::Timeline;
+
+    let sdk = sdk_with(SyncConsent::default());
+    sdk.adopt_page(
+        Timeline::Home,
+        None,
+        vec![
+            boosted_status("boost-1", "booster-1", "orig-1", "author-1"),
+            status("keep"),
+        ],
+        None,
+    );
+
+    let frame = serde_json::json!({"event": "delete", "payload": "orig-1"}).to_string();
+    assert!(
+        sdk.apply_frame(&frame),
+        "removing a boost is a change even when the original was never held"
+    );
+
+    assert!(sdk.read_status("orig-1").is_none());
+    assert!(sdk.read_status("boost-1").is_none());
+    let (statuses, _) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep"],
+        "the wrapper id leaves the timeline along with the deleted post"
+    );
+}
+
+/// A live notification must be visible even while the held page is still within its TTL.
+#[test]
+fn a_live_notification_prepends_to_a_fresh_notifications_page() {
+    use nodus_client_core::StreamEvent;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = sdk_with(SyncConsent::default());
+    sdk.adopt_items(
+        PageKind::Notifications,
+        PageItems::Notifications(vec![note("older")]),
+        Some("cursor-1".to_owned()),
+    );
+
+    let mut live = note("live");
+    live.account = account("live-actor");
+    live.status = Some(status("live-status"));
+    assert!(sdk.apply(&StreamEvent::Notification(Box::new(live.clone()))));
+    assert!(
+        sdk.apply(&StreamEvent::Notification(Box::new(live))),
+        "a repeat of the same notification replaces it in place"
+    );
+
+    assert!(sdk.read_account("live-actor").is_some());
+    assert!(sdk.read_status("live-status").is_some());
+    let page = sdk
+        .page(&PageKind::Notifications)
+        .expect("notifications page");
+    assert!(
+        page.fetched_at.is_some(),
+        "a live notification does not stale the page it joined"
+    );
+    if let PageItems::Notifications(items) = page.items {
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live", "older"]
+        );
+    } else {
+        panic!("expected notifications page");
+    }
+}
+
 fn sample_dm_conversation() -> (Status, nodus_client_core::model::Conversation) {
     let dm_status: Status = serde_json::from_value(serde_json::json!({
         "id": "dm-1",

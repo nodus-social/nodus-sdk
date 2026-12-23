@@ -5,7 +5,7 @@
 //! enum instead of spread across components, and makes the transitions testable
 //! without a browser.
 
-use nodus_client_core::model::{Account, Conversation, Status};
+use nodus_client_core::model::{Account, Conversation, Notification, Status};
 use nodus_protocol::Capabilities;
 
 use crate::page::{PageItems, PageKind};
@@ -73,6 +73,12 @@ pub enum Command {
     /// would drop the rest, and a local copy in the screen would be the second source
     /// of truth this store exists to remove.
     ConversationsUpserted { items: Vec<Conversation> },
+    /// Merge live notifications into the stored page, newest first.
+    ///
+    /// A streaming notification arrives while a fresh page is held, so without this
+    /// the page would hide it until its TTL expired; upserting by id keeps the screen
+    /// current without dropping older notifications.
+    NotificationsUpserted { items: Vec<Notification> },
     /// Drop one account from a people page.
     ///
     /// Unmuting is answered with nothing, so the row has to leave the stored page by
