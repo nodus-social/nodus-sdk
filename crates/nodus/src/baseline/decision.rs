@@ -42,7 +42,7 @@
 //! | `sync_token` | no concept, no route | no concept, no route |
 //! | `favourites` | yes — `200 GET /api/v1/favourites` | yes — `200 POST /api/i/favorites` |
 //! | `bookmarks` | yes — `200 GET /api/v1/bookmarks` | no — `404 POST /api/i/bookmarks`; `i/favorites` is `favourites` |
-//! | `conversations` | yes — `200 GET /api/v1/conversations` | no — `404 POST /api/conversations`; `chat/history` is chat |
+//! | `conversations` | yes — `200 GET /api/v1/conversations` | yes — `200 POST /api/chat/history` (`[]`; the direct-message history) |
 //! | `lists` | yes — `200 GET /api/v1/lists` | yes — `200 POST /api/users/lists/list` |
 //! | `filters` | yes — `200 GET /api/v2/filters` (and `/api/v1/filters`) | no — `404 POST /api/filters/list`; `mute/list` is user mutes |
 //! | `scheduled_statuses` | yes — `200 GET /api/v1/scheduled_statuses` | no — `404 POST /api/scheduled-statuses`; `notes/drafts/list` is a draft |
@@ -128,7 +128,7 @@ pub(super) const fn decision(feature: Feature) -> [bool; 3] {
         Feature::SyncToken => [false, false, false],
         Feature::Favourites => [false, true, true],
         Feature::Bookmarks => [false, true, false],
-        Feature::Conversations => [false, true, false],
+        Feature::Conversations => [false, true, true],
         Feature::Lists => [false, true, true],
         Feature::Filters => [false, true, false],
         Feature::ScheduledStatuses => [false, true, false],

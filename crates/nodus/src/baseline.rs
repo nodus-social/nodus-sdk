@@ -122,7 +122,7 @@ mod tests {
         (Feature::SyncToken, false, false, false),
         (Feature::Favourites, false, true, true),
         (Feature::Bookmarks, false, true, false),
-        (Feature::Conversations, false, true, false),
+        (Feature::Conversations, false, true, true),
         (Feature::Lists, false, true, true),
         (Feature::Filters, false, true, false),
         (Feature::ScheduledStatuses, false, true, false),
@@ -245,6 +245,8 @@ mod tests {
     fn misskey_serves_the_collections_it_has_routes_for() {
         let misskey = active(Provider::Misskey);
         for feature in [
+            Feature::Conversations,
+            Feature::Favourites,
             Feature::Lists,
             Feature::Notifications,
             Feature::Announcements,
@@ -255,7 +257,7 @@ mod tests {
             assert!(misskey.contains(feature), "misskey {feature:?}");
         }
         for feature in [
-            Feature::Conversations,
+            Feature::Bookmarks,
             Feature::Filters,
             Feature::ScheduledStatuses,
             Feature::Markers,
@@ -264,5 +266,21 @@ mod tests {
         ] {
             assert!(!misskey.contains(feature), "misskey {feature:?}");
         }
+    }
+
+    #[test]
+    fn misskey_conversations_are_served_by_chat_history() {
+        let misskey = crate::Capabilities::misskey();
+        assert!(misskey.supports(Feature::Conversations));
+        assert!(misskey.supports(Feature::Favourites));
+        assert!(misskey.supports(Feature::Lists));
+    }
+
+    #[test]
+    fn misskey_bookmarks_schedules_and_markers_remain_absent() {
+        let misskey = crate::Capabilities::misskey();
+        assert!(!misskey.supports(Feature::Bookmarks));
+        assert!(!misskey.supports(Feature::ScheduledStatuses));
+        assert!(!misskey.supports(Feature::Markers));
     }
 }
