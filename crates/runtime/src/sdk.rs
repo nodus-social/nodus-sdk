@@ -28,6 +28,8 @@ use crate::driver::Driver;
 use crate::error::SdkError;
 use crate::reads::Reads;
 
+mod search;
+
 /// Timeline page size for a background refresh.
 ///
 /// Smaller than a manual load: a tick exists to keep the newest page current, and
@@ -1254,7 +1256,8 @@ where
                 (PageItems::Scheduled(items), None)
             }
             PageKind::Search(query) => {
-                let results = InstanceApi::search(&self.instance, query, false)
+                let resolve = search::search_needs_resolve(query);
+                let results = InstanceApi::search(&self.instance, query, resolve)
                     .await
                     .map_err(SdkError::Instance)?;
                 (PageItems::Search(Box::new(results)), None)

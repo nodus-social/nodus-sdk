@@ -874,6 +874,7 @@ struct RichInstance {
     notifications: Vec<Notification>,
     notification_gates: GateQueue<Page<Notification>>,
     conversations: Vec<nodus_client_core::model::Conversation>,
+    search_calls: core::cell::RefCell<Vec<(String, bool)>>,
     search_results: nodus_client_core::model::SearchResults,
 }
 
@@ -887,6 +888,7 @@ impl Default for RichInstance {
             notifications: Vec::new(),
             notification_gates: std::cell::RefCell::new(std::collections::VecDeque::new()),
             conversations: Vec::new(),
+            search_calls: core::cell::RefCell::new(Vec::new()),
             search_results: nodus_client_core::model::SearchResults::default(),
         }
     }
@@ -1355,10 +1357,13 @@ impl nodus_client_core::actions::Search for RichInstance {
 
     fn search(
         &self,
-        _query: &str,
-        _resolve: bool,
+        query: &str,
+        resolve: bool,
     ) -> impl core::future::Future<Output = Result<nodus_client_core::model::SearchResults, Self::Error>>
     {
+        self.search_calls
+            .borrow_mut()
+            .push((query.to_owned(), resolve));
         core::future::ready(Ok(self.search_results.clone()))
     }
 }
@@ -1821,6 +1826,36 @@ fn absorb_upserts_accounts_and_statuses_for_browse_pages() {
     assert!(sdk.read_account("search-status-author").is_some());
     assert!(sdk.read_account("search-orig-author").is_some());
     assert!(sdk.read_status("search-status").is_some());
+}
+
+#[test]
+fn search_page_resolves_links_and_handles_but_not_bare_words() {
+    use nodus_state::page::PageKind;
+
+    let sdk = Sdk::new(
+        RichInstance::default(),
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+
+    block_on(sdk.ensure_page(
+        PageKind::Search("https://misskey.io/@coffee_oishii".to_owned()),
+        None,
+        20,
+        60_000,
+    ))
+    .expect("link search");
+    block_on(sdk.ensure_page(PageKind::Search("rust".to_owned()), None, 20, 60_000))
+        .expect("bare-word search");
+
+    assert_eq!(
+        *sdk.instance.search_calls.borrow(),
+        vec![
+            ("https://misskey.io/@coffee_oishii".to_owned(), true),
+            ("rust".to_owned(), false),
+        ]
+    );
 }
 
 fn signed_in_session() -> nodus_state::Session {
