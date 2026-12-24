@@ -147,6 +147,33 @@ pub struct PreviewStatus {
     pub visibility: Visibility,
     /// Author of the previewed status.
     pub account: Account,
+    /// Attachments the previewed status carries, capped by the instance; absent when the
+    /// post has no media or its content stays behind a sensitive warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_attachments: Vec<PreviewMedia>,
+}
+
+/// One attachment carried by a `"status"` preview card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewMedia {
+    /// Mastodon's media kind: `image`, `gifv`, `video`, `audio` or `unknown`.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// The attachment itself.
+    #[serde(default)]
+    pub url: String,
+    /// A small rendition shown in the preview.
+    #[serde(default)]
+    pub preview_url: String,
+    /// Alt text, when the author wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Blurhash placeholder, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blurhash: Option<String>,
+    /// Whether the attachment itself is sensitive.
+    #[serde(default)]
+    pub sensitive: bool,
 }
 
 fn public_visibility() -> Visibility {

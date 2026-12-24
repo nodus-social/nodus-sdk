@@ -30,7 +30,7 @@ pub use admin::{
     ScannerRule, ScanningSummary, SeverityCount, Topology, TopologyNode, TriggerOutcome,
     WarningPreset,
 };
-pub use card::{PreviewCard, PreviewCardKind, PreviewStatus};
+pub use card::{PreviewCard, PreviewCardKind, PreviewMedia, PreviewStatus};
 pub use discovery::{Suggestion, TrendingLink};
 pub use filter::{
     Filter, FilterAction, FilterContext, FilterDraft, FilterKeyword, FilterV1, FilterV1Draft,
