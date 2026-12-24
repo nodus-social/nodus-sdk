@@ -197,6 +197,7 @@ mod tests {
             also_known_as: Vec::new(),
             fields: Vec::new(),
             emojis: Vec::new(),
+            roles: Vec::new(),
         }
     }
 
@@ -229,6 +230,8 @@ mod tests {
             poll: None,
             edited_at: None,
             pinned: None,
+            card: None,
+            reactions: Vec::new(),
         }
     }
 

@@ -84,6 +84,7 @@ pub fn account(value: &Value) -> Option<Account> {
             .unwrap_or_default(),
         fields: profile_fields(value),
         emojis,
+        roles: Vec::new(),
     })
 }
 
@@ -167,6 +168,8 @@ pub fn status(value: Value) -> Option<Status> {
         poll: value.get("poll").cloned().and_then(poll),
         edited_at: None,
         pinned: None,
+        card: None,
+        reactions: Vec::new(),
     })
 }
 

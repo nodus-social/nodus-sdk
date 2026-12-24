@@ -7,6 +7,7 @@
 //! in exactly one place.
 
 mod admin;
+mod card;
 mod discovery;
 mod filter;
 mod highlights;
@@ -29,6 +30,7 @@ pub use admin::{
     ScannerRule, ScanningSummary, SeverityCount, Topology, TopologyNode, TriggerOutcome,
     WarningPreset,
 };
+pub use card::{PreviewCard, PreviewCardKind, PreviewStatus};
 pub use discovery::{Suggestion, TrendingLink};
 pub use filter::{
     Filter, FilterAction, FilterContext, FilterDraft, FilterKeyword, FilterV1, FilterV1Draft,
@@ -99,6 +101,31 @@ impl PictureMeta {
             .as_ref()
             .map(|shape| (shape.width, shape.height))
     }
+}
+
+/// One role or tag an account carries.
+///
+/// Nodus emits remote Misskey roles and local profile tags in one `roles` array, each
+/// object shaped `{name, color, icon_url, description, badge}`. `name` and `description`
+/// are plain text, not HTML: a renderer must escape them before inserting them into a
+/// document. `color` is a CSS hex colour and `icon_url` an `http`/`https` URL when set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRole {
+    /// Role or tag name, plain text.
+    #[serde(default)]
+    pub name: String,
+    /// CSS hex colour, when the role defines one.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Role icon URL, when one is published.
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    /// Description, plain text; empty when none.
+    #[serde(default)]
+    pub description: String,
+    /// Whether the role is shown as a badge or tag beside the name.
+    #[serde(default)]
+    pub badge: bool,
 }
 
 /// An account, as returned by `/api/v1/accounts/:id`.
@@ -192,6 +219,14 @@ pub struct Actor {
     /// not invent a member the instance never sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emojis: Vec<CustomEmoji>,
+    /// Roles and profile tags the account carries.
+    ///
+    /// A remote account carries what its Misskey profile publishes; a local account
+    /// carries the tags its owner set. An instance that omits the key and an account
+    /// with no roles both decode to an empty list, and an empty list is skipped when
+    /// serialising so a client that reposts the account does not invent the member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<AccountRole>,
 }
 
 impl Actor {
@@ -322,6 +357,20 @@ impl<'de> Deserialize<'de> for Visibility {
     }
 }
 
+/// One reaction and how many accounts chose it.
+///
+/// Nodus merges the remote Misskey reaction tally with local favourites and emits the
+/// list on page reads only. This is display data: the model carries no reaction action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionCount {
+    /// The reaction key: a unicode emoji or a `:shortcode:`.
+    #[serde(default)]
+    pub reaction: String,
+    /// How many accounts chose it.
+    #[serde(default)]
+    pub count: u64,
+}
+
 /// A status (post).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // The flags are the wire's, not ours: Mastodon sends five independent booleans about
@@ -413,6 +462,20 @@ pub struct Post {
     /// Whether the author pinned it to their profile.
     #[serde(default)]
     pub pinned: Option<bool>,
+    /// The link preview card stored for this status, when it has one.
+    ///
+    /// Nodus sends `card: null` when there is none; Mastodon sends the same card object
+    /// shape on statuses that link somewhere. Absent and `null` both decode to `None`,
+    /// and the member is omitted when serialising a status without a card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<PreviewCard>,
+    /// Display-only reaction chips: the merged remote and local tally, most common first.
+    ///
+    /// Nodus fills this on page reads and omits the member when empty, so payloads from
+    /// other surfaces stay as they were. Absent decodes to an empty list, and an empty
+    /// list is skipped when serialising so a plain Mastodon status invents nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionCount>,
 }
 
 /// Mastodon's name for a [`Post`].
