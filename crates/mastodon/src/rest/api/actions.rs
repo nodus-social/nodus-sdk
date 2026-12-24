@@ -14,27 +14,33 @@ use crate::model::{
 use crate::rest::{RestInstance, Transport};
 use crate::{Error, Result};
 
-/// The JSON body a profile change sends when it carries metadata rows.
+/// The JSON body a profile change sends when it carries metadata rows or tags.
 ///
 /// Nodus reads the rows as `fields`; Mastodon reads the same list as `fields_attributes`.
 /// Sending both lets one request set rows on either server, and each ignores the name it
-/// does not know. The other members are flattened from [`ProfileUpdate`], which omits the
-/// ones that were left unset.
+/// does not know. The other members, including the Nodus-local `tags`, are flattened from
+/// [`ProfileUpdate`], which omits the ones that were left unset.
 #[derive(serde::Serialize)]
 struct ProfileCredentials<'a> {
     #[serde(flatten)]
     update: &'a ProfileUpdate,
-    fields_attributes: &'a [ProfileField],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fields_attributes: Option<&'a [ProfileField]>,
 }
 
-/// The JSON body a profile change sends for its metadata rows alone.
+/// The JSON body a profile change sends for its rows and tags after an upload.
 ///
 /// Used as the follow-up when the same change also uploads an image: multipart cannot
-/// spell a nested row list, so the upload lands first and the rows follow here.
+/// spell a nested row list, so the upload lands first and the JSON-only members follow.
+/// Absent members are omitted so the follow-up touches only what the upload could not.
 #[derive(serde::Serialize)]
-struct ProfileFieldRows<'a> {
-    fields: &'a [ProfileField],
-    fields_attributes: &'a [ProfileField],
+struct ProfileFollowUp<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fields: Option<&'a [ProfileField]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fields_attributes: Option<&'a [ProfileField]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<&'a [String]>,
 }
 
 /// Runs a status verb that answers with the status itself.
@@ -181,13 +187,13 @@ impl<T: Transport> AccountActions for RestInstance<T> {
     async fn update_profile(&self, update: &crate::model::ProfileUpdate) -> Result<Account> {
         let url = self.url("/api/v1/accounts/update_credentials")?;
         let upload = update.avatar_image.is_some() || update.header_image.is_some();
-        // `fields` is a nested list, which the endpoint's form encoding cannot spell, so a
-        // change that carries rows goes as JSON. An upload stays multipart because that
-        // is the only encoding that can carry the image bytes.
-        if let Some(fields) = update.fields.as_deref().filter(|_| !upload) {
+        // `fields` is a nested list and `tags` is a Nodus-local list, neither of which the
+        // form encoding is used for here, so a change carrying either goes as JSON. An
+        // upload stays multipart because that is the only encoding that can carry images.
+        if (update.fields.is_some() || update.tags.is_some()) && !upload {
             let body = ProfileCredentials {
                 update,
-                fields_attributes: fields,
+                fields_attributes: update.fields.as_deref(),
             };
             let body =
                 serde_json::to_vec(&body).map_err(|error| Error::Decode(error.to_string()))?;
@@ -233,14 +239,15 @@ impl<T: Transport> AccountActions for RestInstance<T> {
             let uploaded = self
                 .fetch(self.patch_body(url, &content_type, body))
                 .await?;
-            if let Some(fields) = update.fields.as_deref() {
-                // Multipart cannot spell the nested row list, so the upload lands first
-                // and the rows follow in a second JSON write. The second answer reflects
-                // both changes.
+            if update.fields.is_some() || update.tags.is_some() {
+                // Multipart cannot spell the nested row list and carries no tags, so the
+                // upload lands first and the JSON-only members follow in a second write.
+                // The second answer reflects both changes.
                 let url = self.url("/api/v1/accounts/update_credentials")?;
-                let body = ProfileFieldRows {
-                    fields,
-                    fields_attributes: fields,
+                let body = ProfileFollowUp {
+                    fields: update.fields.as_deref(),
+                    fields_attributes: update.fields.as_deref(),
+                    tags: update.tags.as_deref(),
                 };
                 let body =
                     serde_json::to_vec(&body).map_err(|error| Error::Decode(error.to_string()))?;

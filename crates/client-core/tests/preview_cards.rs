@@ -172,3 +172,25 @@ fn a_mastodon_card_without_nodus_extensions_still_decodes() {
     let decoded: Status = serde_json::from_value(encoded).expect("round trip");
     assert_eq!(decoded, status);
 }
+
+#[test]
+fn an_unknown_card_kind_decodes_as_unknown() {
+    let json = r#"{
+        "id": "305",
+        "created_at": "2026-11-12T03:00:00Z",
+        "content": "<p>see https://example.test/clip</p>",
+        "visibility": "public",
+        "account": {"id": "1", "acct": "alice"},
+        "card": {
+            "url": "https://example.test/clip",
+            "title": "Clip",
+            "type": "video",
+            "kind": "clip"
+        }
+    }"#;
+
+    let status: Status = serde_json::from_str(json).expect("valid status with future card kind");
+    let card: &PreviewCard = status.card.as_ref().expect("card");
+    assert_eq!(card.kind, PreviewCardKind::Unknown);
+    assert_eq!(card.card_type, "video");
+}

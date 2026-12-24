@@ -342,6 +342,7 @@ fn update_profile_sends_bot_and_discoverable_fields() {
         avatar: None,
         header: None,
         fields: None,
+        tags: None,
         avatar_image: None,
         header_image: None,
     };
@@ -432,6 +433,77 @@ fn update_profile_sends_six_metadata_rows_in_order() {
     assert_eq!(rows[5]["name"], "Row 6");
     assert_eq!(rows[5]["value"], "value 6");
     assert_eq!(body["fields_attributes"], body["fields"]);
+}
+
+#[test]
+fn update_profile_sends_tags_as_json() {
+    let (instance, requests) = instance_with(vec![ok_json(MINIMAL_ACCOUNT_JSON)]);
+    let update = ProfileUpdate::new()
+        .display_name("Alice")
+        .tags(vec!["rust".to_owned(), "foss".to_owned()]);
+
+    block_on(instance.update_profile(&update)).expect("update_profile");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded.len(), 1);
+    let body = request_json(&recorded[0]);
+    assert_eq!(recorded[0].method, "PATCH");
+    assert_eq!(
+        recorded[0].url,
+        "https://mastodon.example/api/v1/accounts/update_credentials"
+    );
+    assert_eq!(body["display_name"], "Alice");
+    assert_eq!(body["tags"], serde_json::json!(["rust", "foss"]));
+    assert!(body.get("fields").is_none());
+    assert!(body.get("fields_attributes").is_none());
+}
+
+#[test]
+fn update_profile_sends_empty_tags_list_to_clear_them() {
+    let (instance, requests) = instance_with(vec![ok_json(MINIMAL_ACCOUNT_JSON)]);
+    let update = ProfileUpdate::new().tags(Vec::new());
+
+    block_on(instance.update_profile(&update)).expect("update_profile");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded.len(), 1);
+    let body = request_json(&recorded[0]);
+    assert_eq!(body, serde_json::json!({ "tags": [] }));
+}
+
+#[test]
+fn update_profile_sends_upload_and_tags_in_two_requests() {
+    let (instance, requests) = instance_with(vec![
+        ok_json(MINIMAL_ACCOUNT_JSON),
+        ok_json(MINIMAL_ACCOUNT_JSON),
+    ]);
+    let update = ProfileUpdate::new()
+        .display_name("Alice")
+        .avatar_image(ProfileImage::new(b"avatar-bytes", "image/png"))
+        .tags(vec!["rust".to_owned()]);
+
+    block_on(instance.update_profile(&update)).expect("update_profile");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded.len(), 2, "upload and tags need two PATCH requests");
+    for request in recorded.iter() {
+        assert_eq!(request.method, "PATCH");
+        assert_eq!(
+            request.url,
+            "https://mastodon.example/api/v1/accounts/update_credentials"
+        );
+    }
+    let content_type = recorded[0]
+        .header("content-type")
+        .expect("multipart content type");
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+    let upload_body = String::from_utf8_lossy(recorded[0].body.as_deref().unwrap_or_default());
+    assert!(upload_body.contains("name=\"display_name\""));
+    assert!(upload_body.contains("avatar-bytes"));
+    assert!(!upload_body.contains("rust"));
+
+    let body = request_json(&recorded[1]);
+    assert_eq!(body, serde_json::json!({ "tags": ["rust"] }));
 }
 
 #[test]
@@ -806,6 +878,7 @@ fn update_profile_uploads_images_as_multipart_parts() {
         avatar: None,
         header: None,
         fields: None,
+        tags: None,
         avatar_image: Some(ProfileImage::new(b"avatar-bytes", "image/png")),
         header_image: None,
     };

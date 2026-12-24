@@ -335,6 +335,17 @@ pub struct ProfileUpdate {
     /// second JSON request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<ProfileField>>,
+    /// The account's local profile tags; a Nodus-local extension.
+    ///
+    /// A save replaces the whole list: an empty list clears the tags, and leaving this
+    /// unset leaves them alone. The backend sanitises each tag to plain text, splits on
+    /// commas, trims and deduplicates the names, and refuses more than 16 tags or one
+    /// longer than 32 characters. Only local accounts may set tags: a remote account is
+    /// refused, and Mastodon and other servers ignore the member. Tags travel in a JSON
+    /// body; when the change also uploads an image, the multipart upload runs first and
+    /// the tags follow in a second JSON request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// The profile picture, to upload with this change.
     #[serde(skip)]
     pub avatar_image: Option<ProfileImage>,
@@ -480,6 +491,13 @@ impl ProfileUpdate {
         self
     }
 
+    /// Replaces the account's local profile tags; see [`ProfileUpdate::tags`].
+    #[must_use]
+    pub fn tags(mut self, tags: Vec<String>) -> Self {
+        self.tags = Some(tags);
+        self
+    }
+
     /// Whether the result says anything at all.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -491,6 +509,7 @@ impl ProfileUpdate {
             && self.avatar.is_none()
             && self.header.is_none()
             && self.fields.is_none()
+            && self.tags.is_none()
             && self.avatar_image.is_none()
             && self.header_image.is_none()
     }

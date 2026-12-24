@@ -359,8 +359,10 @@ impl<'de> Deserialize<'de> for Visibility {
 
 /// One reaction and how many accounts chose it.
 ///
-/// Nodus merges the remote Misskey reaction tally with local favourites and emits the
-/// list on page reads only. This is display data: the model carries no reaction action.
+/// Nodus merges a remote status's origin reaction map with this instance's local
+/// reaction rows; the overlay is separate from `favourites_count`, which stays the
+/// origin's Mastodon favourite count, so the chips can sum higher. This is display data:
+/// the model carries no reaction action.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactionCount {
     /// The reaction key: a unicode emoji or a `:shortcode:`.
@@ -469,11 +471,13 @@ pub struct Post {
     /// and the member is omitted when serialising a status without a card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<PreviewCard>,
-    /// Display-only reaction chips: the merged remote and local tally, most common first.
+    /// Display-only reaction chips: the origin's reaction map merged with local reaction
+    /// rows, not just favourites, most common first.
     ///
-    /// Nodus fills this on page reads and omits the member when empty, so payloads from
-    /// other surfaces stay as they were. Absent decodes to an empty list, and an empty
-    /// list is skipped when serialising so a plain Mastodon status invents nothing.
+    /// Nodus fills this on every status payload except notifications and omits the member
+    /// when empty, so payloads without chips stay as they were. Absent decodes to an empty
+    /// list, and an empty list is skipped when serialising so a plain Mastodon status
+    /// invents nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionCount>,
 }

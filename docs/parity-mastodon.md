@@ -49,7 +49,7 @@ Endpoints we implement that Mastodon also serves. Behavioural drift noted.
 | POST | /api/v1/follow_requests/:id/reject | AccountActions::reject_follow_request | mastodon/src/rest/api/actions.rs:131 | |
 | GET | /api/v1/mutes | AccountActions::mutes | mastodon/src/rest/api/actions.rs:135 | PageParams cursor |
 | GET | /api/v1/blocks | AccountActions::blocks | mastodon/src/rest/api/actions.rs:140 | PageParams cursor |
-| PATCH | /api/v1/accounts/update_credentials | AccountActions::update_profile | mastodon/src/rest/api/actions.rs:158 | Form, multipart upload, or JSON rows; an upload with rows sends multipart then a JSON rows write; no source[privacy] |
+| PATCH | /api/v1/accounts/update_credentials | AccountActions::update_profile | mastodon/src/rest/api/actions.rs:187 | Form, multipart upload, or JSON rows/tags; an upload with rows or tags sends multipart then a JSON follow-up; `tags` is Nodus-local; no source[privacy] |
 | POST | /api/v2/media | MediaActions::upload_media | mastodon/src/rest/api/actions.rs:211 | Multipart with collision-free boundary; media_upload_request:205 |
 | PUT | /api/v1/media/:id | MediaActions::update_media | mastodon/src/rest/api/actions.rs:288 | Form: description |
 | PUT | /api/v1/media/:id | MediaActions::set_media_sensitive | mastodon/src/rest/api/actions.rs:293 | Form: sensitive |
@@ -308,12 +308,13 @@ All Nodus-only endpoints return 404 on Mastodon. The web FE guards admin screens
    - Standard Mastodon feature; SAFE
 
 7. **ProfileUpdate fields:**
-   - AccountActions::update_profile (actions.rs:158) sends: display_name, note, locked, bot, discoverable, avatar, header
+   - AccountActions::update_profile (actions.rs:187) sends: display_name, note, locked, bot, discoverable, avatar, header, tags
    - Images upload inline: ProfileUpdate.avatar_image/header_image switch the write to
      multipart/form-data (patch_body, mod.rs:261); an image wins over a media id
-   - ProfileUpdate.fields replaces the metadata table; the rows force a JSON body, and a
-     change that also uploads an image sends the multipart upload first followed by a
-     second JSON write carrying only the rows
+   - ProfileUpdate.fields replaces the metadata table and ProfileUpdate.tags replaces
+     Nodus-local account tags; either forces a JSON body, and a change that also uploads
+     an image sends the multipart upload first followed by a second JSON write carrying
+     only the rows/tags. `tags` is ignored by Mastodon and refused for remote accounts.
    - Default post settings (source[privacy], source[sensitive], source[language]) are still absent
 
 8. **Multipart boundary collision avoidance:**
@@ -332,7 +333,7 @@ All Nodus-only endpoints return 404 on Mastodon. The web FE guards admin screens
 
 4. **Follow/mute lack options**: No way to set `notify`, `reblogs`, `languages` on follow (mod.rs:101) or `notifications`, `duration` on mute (actions.rs:104). Clients stuck with SDK defaults.
 
-5. **Profile fields need a follow-up write**: ProfileUpdate.fields sets rows, but a change that also uploads an image sends the upload and rows as two sequential PATCH requests.
+5. **Profile fields and tags need a follow-up write**: ProfileUpdate.fields/tags replace rows/tags, but a change that also uploads an image sends the upload and JSON members as two sequential PATCH requests.
 
 6. **Filter surfaces split**: v1 filters are readable and writable (FilterV1Actions) but not converted to v2 `Filter`; a caller must handle both shapes when the instance version is unknown.
 

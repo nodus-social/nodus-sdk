@@ -14,23 +14,30 @@ use super::{Account, Visibility};
 ///
 /// Nodus emits `"link"` for an ordinary web, photo or video card, `"account"` when the
 /// card embeds a public [`Account`], and `"status"` when it embeds a compact
-/// [`PreviewStatus`]. A Mastodon card omits `kind`, so an absent member decodes as
-/// [`PreviewCardKind::Link`].
+/// [`PreviewStatus`]. The backend never puts `"photo"` or `"video"` in `kind`: those live
+/// in Mastodon's `type` member, which [`PreviewCard::card_type`] keeps. A Mastodon card
+/// omits `kind`, so an absent member decodes as [`PreviewCardKind::Link`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewCardKind {
-    /// An ordinary web page, photo or video preview.
+    /// An ordinary web, photo or video preview; the backend's generic `kind`.
     #[default]
     Link,
-    /// A card whose image is the linked page itself.
+    /// Reserved for a producer that puts an image preview in `kind`.
+    ///
+    /// Nodus keeps that distinction in `type` ([`PreviewCard::card_type`]) and leaves
+    /// `kind` as [`PreviewCardKind::Link`].
     Photo,
-    /// A card with a playable video.
+    /// Reserved for a producer that puts a video preview in `kind`.
+    ///
+    /// Nodus keeps that distinction in `type` ([`PreviewCard::card_type`]) and leaves
+    /// `kind` as [`PreviewCardKind::Link`].
     Video,
-    /// A card that embeds a nested public account.
+    /// A card that embeds a nested public account (`"account"`).
     Account,
-    /// A card that embeds a compact public status preview.
+    /// A card that embeds a compact public status preview (`"status"`).
     Status,
-    /// A kind this client predates.
+    /// A kind this client does not know, e.g. one a newer server adds.
     #[serde(other)]
     Unknown,
 }
@@ -53,7 +60,8 @@ pub struct PreviewCard {
     /// Card description, plain text.
     #[serde(default)]
     pub description: String,
-    /// Mastodon's card kind: `link`, `photo`, `video` or `rich`.
+    /// Mastodon's card type: `link`, `photo`, `video` or `rich`; Nodus uses it for the
+    /// photo/video distinction that `kind` leaves as a link.
     #[serde(default, rename = "type")]
     pub card_type: String,
     /// Author name, when the page declares one.
@@ -89,7 +97,7 @@ pub struct PreviewCard {
     /// Blurhash of the preview image, for a placeholder before it loads.
     #[serde(default)]
     pub blurhash: Option<String>,
-    /// The Nodus discriminator; absent on a Mastodon card.
+    /// The Nodus discriminator: `link`, `account` or `status`; absent on a Mastodon card.
     #[serde(default)]
     pub kind: PreviewCardKind,
     /// The public account a `"account"` card previews.
