@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Account, Visibility};
+use super::{Account, CustomEmoji, Visibility};
 
 /// Which richer preview a status card carries.
 ///
@@ -151,6 +151,9 @@ pub struct PreviewStatus {
     /// post has no media or its content stays behind a sensitive warning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_attachments: Vec<PreviewMedia>,
+    /// Custom emoji the previewed status declares for its text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emojis: Vec<CustomEmoji>,
 }
 
 /// One attachment carried by a `"status"` preview card.
