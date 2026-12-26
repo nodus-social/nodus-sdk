@@ -480,6 +480,14 @@ pub struct Post {
     /// invents nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionCount>,
+    /// The signed-in account's own reaction key on this status, when the backend reports one.
+    ///
+    /// Nodus sends the viewer's reaction under the same key shape the chips use: a unicode
+    /// emoji or a `:shortcode:`. A plain Mastodon status carries no such member, so absent
+    /// and `null` both decode to `None`, and the member is omitted when serialising a status
+    /// the viewer has not reacted to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_reaction: Option<String>,
 }
 
 /// Mastodon's name for a [`Post`].
