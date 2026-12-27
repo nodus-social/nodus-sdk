@@ -118,6 +118,14 @@ impl<T: Transport> MisskeyInstance<T> {
         self.reactions(note_id).await
     }
 
+    /// Resolves a remote ActivityPub URI on this Misskey instance via `/api/ap/show`.
+    ///
+    /// Equivalent to Mastodon's `GET /api/v2/search?q={uri}&resolve=true&limit=1`,
+    /// pulling a remote actor or note into the home instance's local store.
+    pub async fn ap_show(&self, uri: &str) -> Result<Value> {
+        self.call("/api/ap/show", json!({ "uri": uri })).await
+    }
+
     /// Removes the account's reaction and returns the note's new tally.
     ///
     /// Misskey deletes whichever reaction the account placed on the note, so `emoji`

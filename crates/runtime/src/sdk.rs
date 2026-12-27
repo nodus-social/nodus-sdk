@@ -912,10 +912,18 @@ where
     /// includes a server that answers with an error, because a plain Mastodon instance
     /// has no `/api/v1/meta` and is still a server this client can read.
     pub async fn load_capabilities(&self) -> Capabilities {
+        self.load_capabilities_with_fallback(Capabilities::mastodon())
+            .await
+    }
+
+    /// Loads `/api/v1/meta` capabilities, falling back to `fallback` (e.g.
+    /// [`Capabilities::mastodon()`] or [`Capabilities::misskey()`]) when the peer
+    /// does not serve Nodus's meta endpoint.
+    pub async fn load_capabilities_with_fallback(&self, fallback: Capabilities) -> Capabilities {
         let epoch = self.session_epoch.get();
         let capabilities = match self.discovery.meta().await {
             Ok(meta) => Capabilities::from_parts(meta.contract, &meta.features),
-            Err(_) => Capabilities::mastodon(),
+            Err(_) => fallback,
         };
         if self.session_epoch.get() != epoch {
             return capabilities;
