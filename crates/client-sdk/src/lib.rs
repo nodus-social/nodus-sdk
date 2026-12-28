@@ -44,18 +44,22 @@ pub use nodus_state::{
 };
 
 pub use nodus_protocol::{
-    BatchCall, BatchResponse, BatchResult, Capabilities, Feature, StateSyncRequest, SyncDiff,
-    SyncEvent, SyncRoot, SyncStatus, Verb,
+    BatchCall, BatchResponse, BatchResult, Capabilities, Feature, HttpRequest, HttpResponse,
+    Method, NodusInstance, RestInstance, StateSyncRequest, SyncDiff, SyncEvent, SyncRoot,
+    SyncStatus, Token, Transport, Verb,
 };
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+pub use nodus_protocol::{BrowserInstance, GlooTransport, NodusBrowserInstance};
+#[cfg(feature = "native")]
+pub use nodus_protocol::{HttpInstance, NodusHttpInstance, ReqwestTransport};
 
 /// Detect which client API an instance speaks before opening a transport.
 pub mod protocol;
 pub use protocol::{Endpoints, Probe, Protocol};
 
-/// Single polymorphic transport wrapping Nodus, Mastodon, and Misskey.
-#[cfg(all(feature = "mastodon", feature = "misskey"))]
+/// Single Nodus-first polymorphic transport wrapping Nodus, Mastodon, and Misskey.
 pub mod any;
-#[cfg(all(feature = "mastodon", feature = "misskey"))]
 pub use any::AnyInstance;
 
 /// The Nodus-native performance surface.
@@ -64,11 +68,11 @@ pub mod nodus;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use nodus::NodusClient;
 
-/// Mastodon's API, mapped onto the shared client model.
+/// Mastodon compatibility adapter (enabled by default).
 #[cfg(feature = "mastodon")]
 pub use nodus_mastodon as mastodon;
 
-/// Misskey's API, mapped onto the shared client model.
+/// Misskey compatibility adapter (enabled by default).
 #[cfg(feature = "misskey")]
 pub use nodus_misskey as misskey;
 

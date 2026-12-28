@@ -25,27 +25,38 @@ use nodus_client_core::model::{
     List, LocalId, MarkerTimeline, Markers, Notification, Page, PageParams, Preferences,
     PreferencesPatch, Relationship, SearchResults, Status, StreamKind, Tag,
 };
-use nodus_client_core::rest::{HttpRequest, HttpResponse, Method, Transport};
 use nodus_client_core::{Error, Instance, Result};
+use nodus_protocol::Capabilities;
+use nodus_protocol::rest::{
+    DEFAULT_RETRY_AFTER_S, HttpRequest, HttpResponse, MAX_ERROR_BODY, Method, Token, Transport,
+};
 use serde_json::{Value, json};
 use url::Url;
 
 pub use convert::note_html;
 pub use note_actions::Reactions;
 
-/// One Misskey instance, one token, one transport.
+/// One Misskey instance, one token, one transport (built on [`nodus_protocol::rest`]).
 pub struct MisskeyInstance<T: Transport> {
     base: Url,
-    token: String,
+    token: Token,
     transport: T,
 }
+
+/// Native `reqwest` Misskey adapter.
+#[cfg(feature = "native")]
+pub type MisskeyHttpInstance = MisskeyInstance<nodus_protocol::ReqwestTransport>;
+
+/// Browser `gloo-net` Misskey adapter.
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+pub type MisskeyBrowserInstance = MisskeyInstance<nodus_protocol::GlooTransport>;
 
 impl<T: Transport> fmt::Debug for MisskeyInstance<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MisskeyInstance")
             .field("base", &self.base.as_str())
-            .field("token", &"<redacted>")
+            .field("token", &self.token)
             .finish_non_exhaustive()
     }
 }
@@ -66,9 +77,15 @@ impl<T: Transport> MisskeyInstance<T> {
     pub fn with_transport(instance: &Instance, token: impl Into<String>, transport: T) -> Self {
         Self {
             base: instance.base.clone(),
-            token: token.into(),
+            token: Token::from(token.into()),
             transport,
         }
+    }
+
+    /// Baseline Misskey capability set advertised by this adapter.
+    #[must_use]
+    pub fn capabilities() -> Capabilities {
+        Capabilities::misskey()
     }
 
     /// The instance this client talks to.
@@ -85,9 +102,10 @@ impl<T: Transport> MisskeyInstance<T> {
     /// Returns the raw response so migration calls can inspect the error code before
     /// ordinary status mapping; every other call goes through [`Self::call`].
     async fn post(&self, path: &str, mut body: Value) -> Result<HttpResponse> {
-        if !self.token.is_empty() {
+        let token = self.token.expose();
+        if !token.is_empty() {
             if let Value::Object(ref mut fields) = body {
-                fields.insert("i".to_owned(), Value::String(self.token.clone()));
+                fields.insert("i".to_owned(), Value::String(token.to_owned()));
             }
         }
         let url = self.url(path)?;
@@ -116,7 +134,7 @@ impl<T: Transport> MisskeyInstance<T> {
                 .map_err(|error| Error::Decode(error.to_string())),
             401 | 403 => Err(Error::Unauthorized),
             429 => Err(Error::RateLimited {
-                retry_after_s: response.retry_after_s.unwrap_or(300),
+                retry_after_s: response.retry_after_s.unwrap_or(DEFAULT_RETRY_AFTER_S),
             }),
             status => {
                 let body = String::from_utf8_lossy(&response.body);
@@ -129,7 +147,7 @@ impl<T: Transport> MisskeyInstance<T> {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     })
-                    .unwrap_or_else(|| body.chars().take(200).collect());
+                    .unwrap_or_else(|| body.chars().take(MAX_ERROR_BODY).collect());
                 Err(Error::Status { status, message })
             }
         }

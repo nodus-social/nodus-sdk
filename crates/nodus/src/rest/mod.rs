@@ -17,7 +17,7 @@
 use core::fmt;
 
 use serde::de::DeserializeOwned;
-use url::Url;
+pub use url::Url;
 
 #[cfg(any(test, all(target_arch = "wasm32", feature = "wasm")))]
 use crate::model::StreamKind;
@@ -65,27 +65,30 @@ impl From<String> for Token {
 
 pub use nodus_client_core::rest::{HttpRequest, HttpResponse, Method, Transport};
 
-/// One instance, one token, one transport.
+/// One Nodus instance, one token, one transport.
 ///
 /// Everything that does not depend on the platform lives here; `native` and
 /// `wasm` add a `Transport` and, in the browser, a streaming socket.
 #[derive(Clone)]
-pub struct RestInstance<T: Transport> {
+pub struct NodusInstance<T: Transport> {
     base: Url,
     token: Token,
     transport: T,
 }
 
-impl<T: Transport> fmt::Debug for RestInstance<T> {
+/// Compatibility alias for [`NodusInstance`].
+pub type RestInstance<T> = NodusInstance<T>;
+
+impl<T: Transport> fmt::Debug for NodusInstance<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RestInstance")
+        f.debug_struct("NodusInstance")
             .field("base", &self.base.as_str())
             .field("token", &self.token)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Transport> RestInstance<T> {
+impl<T: Transport> NodusInstance<T> {
     /// Builds an instance from a token and a transport.
     ///
     /// Each platform adds a `new(instance, token)` on top that supplies its own

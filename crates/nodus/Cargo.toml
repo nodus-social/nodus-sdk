@@ -1,6 +1,6 @@
 [package]
 name = "nodus-protocol"
-description = "The Nodus extensions to the Mastodon surface: capability negotiation, event subscriptions, batch requests"
+description = "The canonical Nodus client protocol, REST/WS/SSE transports, and extensions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,11 +8,28 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+native = ["dep:reqwest"]
+wasm = ["dep:gloo-net", "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
+
 [dependencies]
 nodus-client-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+url = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"], optional = true }
+gloo-net = { version = "0.6", default-features = false, features = ["http"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "BinaryType",
+    "CloseEvent",
+    "Event",
+    "MessageEvent",
+    "WebSocket",
+] }
 
 [lints]
 workspace = true

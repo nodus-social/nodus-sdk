@@ -8,6 +8,7 @@ mod highlights;
 mod markers;
 mod meta;
 mod migration;
+mod nodus;
 mod registration;
 mod schedule;
 mod sessions;

@@ -28,7 +28,7 @@ impl ReqwestTransport {
     pub fn new() -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
-            .user_agent(concat!("nodus-calculator/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("nodus-sdk/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("the TLS stack must be usable");
         Self { http }
@@ -131,8 +131,11 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     out
 }
 
-/// The native instance handle: the shared endpoint implementation over [`ReqwestTransport`].
-pub type HttpInstance = RestInstance<ReqwestTransport>;
+/// The canonical native Nodus instance handle over [`ReqwestTransport`].
+pub type NodusHttpInstance = RestInstance<ReqwestTransport>;
+
+/// Compatibility alias for [`NodusHttpInstance`].
+pub type HttpInstance = NodusHttpInstance;
 
 impl RestInstance<ReqwestTransport> {
     /// Builds a transport with a client tuned for server-side use.

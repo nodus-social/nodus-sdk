@@ -632,15 +632,8 @@ dependencies = [
 name = "nodus-mastodon"
 version = "0.1.0"
 dependencies = [
- "gloo-net",
- "js-sys",
  "nodus-client-core",
- "reqwest",
- "serde",
- "serde_json",
- "url",
- "wasm-bindgen",
- "web-sys",
+ "nodus-protocol",
 ]
 
 [[package]]
@@ -649,6 +642,7 @@ version = "0.1.0"
 dependencies = [
  "js-sys",
  "nodus-client-core",
+ "nodus-protocol",
  "serde",
  "serde_json",
  "url",
@@ -668,10 +662,16 @@ dependencies = [
 name = "nodus-protocol"
 version = "0.1.0"
 dependencies = [
+ "gloo-net",
+ "js-sys",
  "nodus-client-core",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

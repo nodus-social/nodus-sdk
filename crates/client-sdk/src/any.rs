@@ -1,7 +1,9 @@
-//! Single polymorphic transport wrapping Nodus, Mastodon, and Misskey instances.
+//! Single Nodus-first polymorphic transport wrapping Nodus, Mastodon, and Misskey instances.
 //!
 //! Inspired by `matrix-rust-sdk`: callers construct one `Sdk<AnyInstance<T>, D, P, C>`
-//! instead of keeping separate side-bridges per server dialect.
+//! instead of keeping separate side-bridges per server dialect. [`AnyInstance::Nodus`]
+//! is always available; [`AnyInstance::Mastodon`] and [`AnyInstance::Misskey`] are
+//! enabled by default and can be disabled via `default-features = false`.
 
 use nodus_client_core::actions::{
     AccountActions, Browse, FilterActions, HighlightActions, MigrationActions, ScheduleActions,
@@ -15,54 +17,84 @@ use nodus_client_core::model::{
     Relationship, Rule, ScheduledStatus, SearchResults, Status, StreamKind, Suggestion,
 };
 use nodus_client_core::rest::Transport;
-use nodus_client_core::{Error, Result};
+use nodus_client_core::{Error, Instance, Result};
 
 use crate::Protocol;
 
-/// One transport handle covering Nodus, Mastodon, and Misskey servers.
+/// One transport handle covering Nodus (canonical), Mastodon, and Misskey servers.
 #[derive(Debug, Clone)]
 pub enum AnyInstance<T: Transport> {
-    /// Mastodon-compatible REST server (tagged as [`Protocol::Nodus`] or [`Protocol::Mastodon`]).
-    Mastodon {
-        /// Whether this server advertises Nodus native extensions.
-        protocol: Protocol,
-        /// Underlying Mastodon REST adapter.
-        client: nodus_mastodon::rest::RestInstance<T>,
-    },
-    /// Misskey server (JSON POST `/api/*` dialect).
+    /// Canonical Nodus instance (`/api/v1/*` + `/api/v1/nodus/*`).
+    Nodus(nodus_protocol::NodusInstance<T>),
+    /// Mastodon compatibility adapter over [`nodus_protocol::NodusInstance`].
+    #[cfg(feature = "mastodon")]
+    Mastodon(nodus_mastodon::MastodonInstance<T>),
+    /// Misskey compatibility adapter (`/api/*`, body token `i`).
+    #[cfg(feature = "misskey")]
     Misskey(nodus_misskey::MisskeyInstance<T>),
 }
 
 impl<T: Transport> AnyInstance<T> {
-    /// Wraps a Nodus instance (full server-side filtering, sorting, and offset cursors).
+    /// Wraps a canonical Nodus instance.
     #[must_use]
-    pub const fn nodus(client: nodus_mastodon::rest::RestInstance<T>) -> Self {
-        Self::Mastodon {
-            protocol: Protocol::Nodus,
-            client,
-        }
+    pub const fn nodus(client: nodus_protocol::NodusInstance<T>) -> Self {
+        Self::Nodus(client)
     }
 
-    /// Wraps a plain Mastodon instance.
+    /// Wraps a Mastodon instance adapter.
+    #[cfg(feature = "mastodon")]
     #[must_use]
-    pub const fn mastodon(client: nodus_mastodon::rest::RestInstance<T>) -> Self {
-        Self::Mastodon {
-            protocol: Protocol::Mastodon,
-            client,
-        }
+    pub const fn mastodon(client: nodus_mastodon::MastodonInstance<T>) -> Self {
+        Self::Mastodon(client)
     }
 
-    /// Wraps a Misskey instance.
+    /// Wraps a Misskey instance adapter.
+    #[cfg(feature = "misskey")]
     #[must_use]
     pub const fn misskey(client: nodus_misskey::MisskeyInstance<T>) -> Self {
         Self::Misskey(client)
+    }
+
+    /// Builds the appropriate variant for a detected [`Protocol`], falling back to
+    /// [`Self::Nodus`] when the corresponding optional adapter feature is disabled.
+    #[must_use]
+    pub fn for_protocol(
+        protocol: Protocol,
+        instance: &Instance,
+        token: impl Into<String>,
+        transport: T,
+    ) -> Self {
+        match protocol {
+            Protocol::Nodus => Self::Nodus(nodus_protocol::NodusInstance::with_transport(
+                instance, token, transport,
+            )),
+            #[cfg(feature = "mastodon")]
+            Protocol::Mastodon => Self::Mastodon(nodus_mastodon::MastodonInstance::with_transport(
+                instance, token, transport,
+            )),
+            #[cfg(not(feature = "mastodon"))]
+            Protocol::Mastodon => Self::Nodus(nodus_protocol::NodusInstance::with_transport(
+                instance, token, transport,
+            )),
+            #[cfg(feature = "misskey")]
+            Protocol::Misskey => Self::Misskey(nodus_misskey::MisskeyInstance::with_transport(
+                instance, token, transport,
+            )),
+            #[cfg(not(feature = "misskey"))]
+            Protocol::Misskey => Self::Nodus(nodus_protocol::NodusInstance::with_transport(
+                instance, token, transport,
+            )),
+        }
     }
 
     /// The active protocol dialect.
     #[must_use]
     pub const fn protocol(&self) -> Protocol {
         match self {
-            Self::Mastodon { protocol, .. } => *protocol,
+            Self::Nodus(_) => Protocol::Nodus,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(_) => Protocol::Mastodon,
+            #[cfg(feature = "misskey")]
             Self::Misskey(_) => Protocol::Misskey,
         }
     }
@@ -77,8 +109,23 @@ impl<T: Transport> AnyInstance<T> {
 macro_rules! delegate_instance_api {
     ($self:expr, $method:ident $(, $arg:expr)*) => {
         match $self {
-            Self::Mastodon { client, .. } => InstanceApi::$method(client $(, $arg)*).await,
+            Self::Nodus(client) => InstanceApi::$method(client $(, $arg)*).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => InstanceApi::$method(client $(, $arg)*).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => InstanceApi::$method(client $(, $arg)*).await,
+        }
+    };
+}
+
+macro_rules! delegate_rest_or_misskey_err {
+    ($self:expr, $trait:path, $method:ident, $unsupported:expr $(, $arg:expr)*) => {
+        match $self {
+            Self::Nodus(client) => <nodus_protocol::NodusInstance<T> as $trait>::$method(client $(, $arg)*).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => <nodus_mastodon::MastodonInstance<T> as $trait>::$method(client $(, $arg)*).await,
+            #[cfg(feature = "misskey")]
+            Self::Misskey(_) => Err(Error::Unsupported($unsupported)),
         }
     };
 }
@@ -196,40 +243,56 @@ impl<T: Transport> AccountActions for AnyInstance<T> {
     type Error = Error;
 
     async fn block(&self, id: &LocalId) -> Result<Relationship> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::block(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("blocking via AccountActions on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            block,
+            "blocking via AccountActions on Misskey",
+            id
+        )
     }
     async fn unblock(&self, id: &LocalId) -> Result<Relationship> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::unblock(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported(
-                "unblocking via AccountActions on Misskey",
-            )),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            unblock,
+            "unblocking via AccountActions on Misskey",
+            id
+        )
     }
     async fn mute(&self, id: &LocalId) -> Result<Relationship> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::mute(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("muting via AccountActions on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            mute,
+            "muting via AccountActions on Misskey",
+            id
+        )
     }
     async fn unmute(&self, id: &LocalId) -> Result<Relationship> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::unmute(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("unmuting via AccountActions on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            unmute,
+            "unmuting via AccountActions on Misskey",
+            id
+        )
     }
     async fn relationships(&self, ids: &[LocalId]) -> Result<Vec<Relationship>> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::relationships(client, ids).await,
-            Self::Misskey(_) => Err(Error::Unsupported("batch relationships on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            relationships,
+            "batch relationships on Misskey",
+            ids
+        )
     }
     async fn followers(&self, id: &LocalId, params: PageParams) -> Result<Page<Account>> {
         match self {
-            Self::Mastodon { client, .. } => AccountActions::followers(client, id, params).await,
+            Self::Nodus(client) => AccountActions::followers(client, id, params).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => AccountActions::followers(client, id, params).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => InstanceApi::account_followers(client, id, params).await,
         }
     }
@@ -240,49 +303,48 @@ impl<T: Transport> AccountActions for AnyInstance<T> {
         params: PageParams,
     ) -> Result<Page<Account>> {
         match self {
-            Self::Mastodon { client, .. } => {
+            Self::Nodus(client) => AccountActions::followers_query(client, id, query, params).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => {
                 AccountActions::followers_query(client, id, query, params).await
             }
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => InstanceApi::account_followers(client, id, params).await,
         }
     }
     async fn follow_requests(&self) -> Result<Vec<Account>> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::follow_requests(client).await,
-            Self::Misskey(client) => InstanceApi::follow_requests(client).await,
-        }
+        delegate_instance_api!(self, follow_requests)
     }
     async fn authorize_follow_request(&self, id: &LocalId) -> Result<Relationship> {
-        match self {
-            Self::Mastodon { client, .. } => {
-                AccountActions::authorize_follow_request(client, id).await
-            }
-            Self::Misskey(_) => Err(Error::Unsupported("authorizing follow requests on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            authorize_follow_request,
+            "authorizing follow requests on Misskey",
+            id
+        )
     }
     async fn reject_follow_request(&self, id: &LocalId) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => {
-                AccountActions::reject_follow_request(client, id).await
-            }
-            Self::Misskey(_) => Err(Error::Unsupported("rejecting follow requests on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            reject_follow_request,
+            "rejecting follow requests on Misskey",
+            id
+        )
     }
     async fn mutes(&self, params: PageParams) -> Result<Page<Account>> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::mutes(client, params).await,
-            Self::Misskey(client) => InstanceApi::mutes(client, params).await,
-        }
+        delegate_instance_api!(self, mutes, params)
     }
     async fn blocks(&self, params: PageParams) -> Result<Page<Account>> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::blocks(client, params).await,
-            Self::Misskey(client) => InstanceApi::blocks(client, params).await,
-        }
+        delegate_instance_api!(self, blocks, params)
     }
     async fn following(&self, id: &LocalId, params: PageParams) -> Result<Page<Account>> {
         match self {
-            Self::Mastodon { client, .. } => AccountActions::following(client, id, params).await,
+            Self::Nodus(client) => AccountActions::following(client, id, params).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => AccountActions::following(client, id, params).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => InstanceApi::account_following(client, id, params).await,
         }
     }
@@ -293,17 +355,23 @@ impl<T: Transport> AccountActions for AnyInstance<T> {
         params: PageParams,
     ) -> Result<Page<Account>> {
         match self {
-            Self::Mastodon { client, .. } => {
+            Self::Nodus(client) => AccountActions::following_query(client, id, query, params).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => {
                 AccountActions::following_query(client, id, query, params).await
             }
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => InstanceApi::account_following(client, id, params).await,
         }
     }
     async fn update_profile(&self, update: &ProfileUpdate) -> Result<Account> {
-        match self {
-            Self::Mastodon { client, .. } => AccountActions::update_profile(client, update).await,
-            Self::Misskey(_) => Err(Error::Unsupported("updating profile on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            AccountActions,
+            update_profile,
+            "updating profile on Misskey",
+            update
+        )
     }
 }
 
@@ -311,94 +379,89 @@ impl<T: Transport> Browse for AnyInstance<T> {
     type Error = Error;
 
     async fn favourites(&self, params: PageParams) -> Result<Page<Status>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::favourites(client, params).await,
-            Self::Misskey(client) => InstanceApi::favourites(client, params).await,
-        }
+        delegate_instance_api!(self, favourites, params)
     }
     async fn bookmarks(&self, params: PageParams) -> Result<Page<Status>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::bookmarks(client, params).await,
-            Self::Misskey(client) => InstanceApi::bookmarks(client, params).await,
-        }
+        delegate_instance_api!(self, bookmarks, params)
     }
     async fn conversations(&self, params: PageParams) -> Result<Page<Conversation>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::conversations(client, params).await,
-            Self::Misskey(client) => InstanceApi::conversations(client, params).await,
-        }
+        delegate_instance_api!(self, conversations, params)
     }
     async fn mark_conversation_read(&self, id: &str) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::mark_conversation_read(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("marking conversations read on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            Browse,
+            mark_conversation_read,
+            "marking conversations read on Misskey",
+            id
+        )
     }
     async fn directory(&self, local_only: bool, offset: u32) -> Result<Vec<Account>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::directory(client, local_only, offset).await,
-            Self::Misskey(client) => InstanceApi::directory(client, local_only, offset).await,
-        }
+        delegate_instance_api!(self, directory, local_only, offset)
     }
     async fn suggestions(&self, limit: u16) -> Result<Vec<Suggestion>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::suggestions(client, limit).await,
-            Self::Misskey(_) => Err(Error::Unsupported("suggestions on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(self, Browse, suggestions, "suggestions on Misskey", limit)
     }
     async fn mute_conversation(&self, id: &str, muted: bool) -> Result<Conversation> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::mute_conversation(client, id, muted).await,
-            Self::Misskey(_) => Err(Error::Unsupported("muting conversations on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            Browse,
+            mute_conversation,
+            "muting conversations on Misskey",
+            id,
+            muted
+        )
     }
     async fn lists(&self) -> Result<Vec<List>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::lists(client).await,
-            Self::Misskey(client) => InstanceApi::lists(client).await,
-        }
+        delegate_instance_api!(self, lists)
     }
     async fn create_list(&self, title: &str) -> Result<List> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::create_list(client, title).await,
-            Self::Misskey(_) => Err(Error::Unsupported("creating lists on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            Browse,
+            create_list,
+            "creating lists on Misskey",
+            title
+        )
     }
     async fn rename_list(&self, id: &str, title: &str) -> Result<List> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::rename_list(client, id, title).await,
-            Self::Misskey(_) => Err(Error::Unsupported("renaming lists on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            Browse,
+            rename_list,
+            "renaming lists on Misskey",
+            id,
+            title
+        )
     }
     async fn delete_list(&self, id: &str) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::delete_list(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("deleting lists on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(self, Browse, delete_list, "deleting lists on Misskey", id)
     }
     async fn add_to_list(&self, id: &str, accounts: &[LocalId]) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::add_to_list(client, id, accounts).await,
-            Self::Misskey(_) => Err(Error::Unsupported("editing lists on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            Browse,
+            add_to_list,
+            "editing lists on Misskey",
+            id,
+            accounts
+        )
     }
     async fn remove_from_list(&self, id: &str, accounts: &[LocalId]) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::remove_from_list(client, id, accounts).await,
-            Self::Misskey(_) => Err(Error::Unsupported("editing lists on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            Browse,
+            remove_from_list,
+            "editing lists on Misskey",
+            id,
+            accounts
+        )
     }
     async fn list_accounts(&self, id: &str) -> Result<Vec<Account>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::list_accounts(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("list members on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(self, Browse, list_accounts, "list members on Misskey", id)
     }
     async fn list_timeline(&self, id: &str, params: PageParams) -> Result<Page<Status>> {
-        match self {
-            Self::Mastodon { client, .. } => Browse::list_timeline(client, id, params).await,
-            Self::Misskey(client) => InstanceApi::list_timeline(client, id, params).await,
-        }
+        delegate_instance_api!(self, list_timeline, id, params)
     }
 }
 
@@ -414,24 +477,31 @@ impl<T: Transport> ScheduleActions for AnyInstance<T> {
     type Error = Error;
 
     async fn scheduled(&self) -> Result<Vec<ScheduledStatus>> {
-        match self {
-            Self::Mastodon { client, .. } => ScheduleActions::scheduled(client).await,
-            Self::Misskey(_) => Err(Error::Unsupported("scheduled statuses on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            ScheduleActions,
+            scheduled,
+            "scheduled statuses on Misskey"
+        )
     }
     async fn schedule(&self, draft: &Draft, at: &str) -> Result<ScheduledStatus> {
-        match self {
-            Self::Mastodon { client, .. } => ScheduleActions::schedule(client, draft, at).await,
-            Self::Misskey(_) => Err(Error::Unsupported("scheduling statuses on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            ScheduleActions,
+            schedule,
+            "scheduling statuses on Misskey",
+            draft,
+            at
+        )
     }
     async fn cancel_scheduled(&self, id: &str) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => ScheduleActions::cancel_scheduled(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported(
-                "cancelling scheduled statuses on Misskey",
-            )),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            ScheduleActions,
+            cancel_scheduled,
+            "cancelling scheduled statuses on Misskey",
+            id
+        )
     }
 }
 
@@ -442,22 +512,26 @@ impl<T: Transport> FilterActions for AnyInstance<T> {
         delegate_instance_api!(self, filters)
     }
     async fn create_filter(&self, draft: &FilterDraft) -> Result<Filter> {
-        match self {
-            Self::Mastodon { client, .. } => FilterActions::create_filter(client, draft).await,
-            Self::Misskey(_) => Err(Error::Unsupported("filters on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            FilterActions,
+            create_filter,
+            "filters on Misskey",
+            draft
+        )
     }
     async fn update_filter(&self, id: &str, draft: &FilterDraft) -> Result<Filter> {
-        match self {
-            Self::Mastodon { client, .. } => FilterActions::update_filter(client, id, draft).await,
-            Self::Misskey(_) => Err(Error::Unsupported("filters on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            FilterActions,
+            update_filter,
+            "filters on Misskey",
+            id,
+            draft
+        )
     }
     async fn delete_filter(&self, id: &str) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => FilterActions::delete_filter(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("filters on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(self, FilterActions, delete_filter, "filters on Misskey", id)
     }
 }
 
@@ -468,22 +542,25 @@ impl<T: Transport> HighlightActions for AnyInstance<T> {
         delegate_instance_api!(self, featured_tags, id)
     }
     async fn feature_tag(&self, name: &str) -> Result<FeaturedTag> {
-        match self {
-            Self::Mastodon { client, .. } => HighlightActions::feature_tag(client, name).await,
-            Self::Misskey(_) => Err(Error::Unsupported("featured tags on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            HighlightActions,
+            feature_tag,
+            "featured tags on Misskey",
+            name
+        )
     }
     async fn unfeature_tag(&self, id: &str) -> Result<()> {
-        match self {
-            Self::Mastodon { client, .. } => HighlightActions::unfeature_tag(client, id).await,
-            Self::Misskey(_) => Err(Error::Unsupported("featured tags on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(
+            self,
+            HighlightActions,
+            unfeature_tag,
+            "featured tags on Misskey",
+            id
+        )
     }
     async fn rules(&self) -> Result<Vec<Rule>> {
-        match self {
-            Self::Mastodon { client, .. } => HighlightActions::rules(client).await,
-            Self::Misskey(_) => Err(Error::Unsupported("instance rules on Misskey")),
-        }
+        delegate_rest_or_misskey_err!(self, HighlightActions, rules, "instance rules on Misskey")
     }
 }
 
@@ -495,9 +572,10 @@ impl<T: Transport> SettingsActions for AnyInstance<T> {
     }
     async fn update_preferences(&self, patch: &PreferencesPatch) -> Result<Preferences> {
         match self {
-            Self::Mastodon { client, .. } => {
-                SettingsActions::update_preferences(client, patch).await
-            }
+            Self::Nodus(client) => SettingsActions::update_preferences(client, patch).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => SettingsActions::update_preferences(client, patch).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => SettingsActions::update_preferences(client, patch).await,
         }
     }
@@ -506,9 +584,10 @@ impl<T: Transport> SettingsActions for AnyInstance<T> {
     }
     async fn dismiss_announcement(&self, id: &str) -> Result<()> {
         match self {
-            Self::Mastodon { client, .. } => {
-                SettingsActions::dismiss_announcement(client, id).await
-            }
+            Self::Nodus(client) => SettingsActions::dismiss_announcement(client, id).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => SettingsActions::dismiss_announcement(client, id).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => SettingsActions::dismiss_announcement(client, id).await,
         }
     }
@@ -519,25 +598,37 @@ impl<T: Transport> MigrationActions for AnyInstance<T> {
 
     async fn move_account(&self, acct: &str) -> Result<Account> {
         match self {
-            Self::Mastodon { client, .. } => MigrationActions::move_account(client, acct).await,
+            Self::Nodus(client) => MigrationActions::move_account(client, acct).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => MigrationActions::move_account(client, acct).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => MigrationActions::move_account(client, acct).await,
         }
     }
     async fn aliases(&self) -> Result<Vec<AccountAlias>> {
         match self {
-            Self::Mastodon { client, .. } => MigrationActions::aliases(client).await,
+            Self::Nodus(client) => MigrationActions::aliases(client).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => MigrationActions::aliases(client).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => MigrationActions::aliases(client).await,
         }
     }
     async fn add_alias(&self, acct: &str) -> Result<AccountAlias> {
         match self {
-            Self::Mastodon { client, .. } => MigrationActions::add_alias(client, acct).await,
+            Self::Nodus(client) => MigrationActions::add_alias(client, acct).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => MigrationActions::add_alias(client, acct).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => MigrationActions::add_alias(client, acct).await,
         }
     }
     async fn remove_alias(&self, id: &str) -> Result<()> {
         match self {
-            Self::Mastodon { client, .. } => MigrationActions::remove_alias(client, id).await,
+            Self::Nodus(client) => MigrationActions::remove_alias(client, id).await,
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => MigrationActions::remove_alias(client, id).await,
+            #[cfg(feature = "misskey")]
             Self::Misskey(client) => MigrationActions::remove_alias(client, id).await,
         }
     }
@@ -570,28 +661,24 @@ mod tests {
     #[test]
     fn any_instance_exposes_protocol_capabilities_uniformly() {
         let inst = Instance::parse("https://nodus.example").expect("valid");
-        let nodus = AnyInstance::nodus(nodus_mastodon::rest::RestInstance::with_transport(
-            &inst,
-            "tok",
-            StaticTransport,
-        ));
+        let nodus = AnyInstance::for_protocol(Protocol::Nodus, &inst, "tok", StaticTransport);
         assert_eq!(nodus.protocol(), Protocol::Nodus);
         assert!(nodus.supports_server_profile_queries());
 
-        let masto = AnyInstance::mastodon(nodus_mastodon::rest::RestInstance::with_transport(
-            &inst,
-            "tok",
-            StaticTransport,
-        ));
-        assert_eq!(masto.protocol(), Protocol::Mastodon);
-        assert!(!masto.supports_server_profile_queries());
+        #[cfg(feature = "mastodon")]
+        {
+            let masto =
+                AnyInstance::for_protocol(Protocol::Mastodon, &inst, "tok", StaticTransport);
+            assert_eq!(masto.protocol(), Protocol::Mastodon);
+            assert!(!masto.supports_server_profile_queries());
+        }
 
-        let misskey = AnyInstance::misskey(nodus_misskey::MisskeyInstance::with_transport(
-            &inst,
-            "tok",
-            StaticTransport,
-        ));
-        assert_eq!(misskey.protocol(), Protocol::Misskey);
-        assert!(!misskey.supports_server_profile_queries());
+        #[cfg(feature = "misskey")]
+        {
+            let misskey =
+                AnyInstance::for_protocol(Protocol::Misskey, &inst, "tok", StaticTransport);
+            assert_eq!(misskey.protocol(), Protocol::Misskey);
+            assert!(!misskey.supports_server_profile_queries());
+        }
     }
 }

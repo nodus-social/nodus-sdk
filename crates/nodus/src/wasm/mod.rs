@@ -10,4 +10,4 @@
 mod client;
 mod stream;
 
-pub use client::{BrowserInstance, GlooTransport};
+pub use client::{BrowserInstance, GlooTransport, NodusBrowserInstance};

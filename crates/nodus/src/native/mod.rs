@@ -7,4 +7,4 @@
 
 mod client;
 
-pub use client::{HttpInstance, ReqwestTransport};
+pub use client::{HttpInstance, NodusHttpInstance, ReqwestTransport};

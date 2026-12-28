@@ -1,6 +1,6 @@
 [package]
 name = "nodus-mastodon"
-description = "Mastodon API compatibility: REST endpoints and native/browser transports over nodus-client-core"
+description = "Thin Mastodon API compatibility adapter over nodus-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,24 +10,11 @@ repository.workspace = true
 
 [dependencies]
 nodus-client-core = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-url = { workspace = true }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"], optional = true }
-gloo-net = { version = "0.6", default-features = false, features = ["http"], optional = true }
-wasm-bindgen = { version = "0.2", optional = true }
-js-sys = { version = "0.3", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
-    "BinaryType",
-    "CloseEvent",
-    "Event",
-    "MessageEvent",
-    "WebSocket",
-] }
+nodus-protocol = { workspace = true }
 
 [features]
-native = ["dep:reqwest"]
-wasm = ["dep:gloo-net", "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
+native = ["nodus-protocol/native"]
+wasm = ["nodus-protocol/wasm"]
 
 [lints]
 workspace = true

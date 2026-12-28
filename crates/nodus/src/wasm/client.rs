@@ -140,8 +140,11 @@ fn headers_of(entries: &[(String, String)]) -> Headers {
     headers
 }
 
-/// The browser instance handle: the shared endpoint implementation over [`GlooTransport`].
-pub type BrowserInstance = RestInstance<GlooTransport>;
+/// The canonical browser Nodus instance handle over [`GlooTransport`].
+pub type NodusBrowserInstance = RestInstance<GlooTransport>;
+
+/// Compatibility alias for [`NodusBrowserInstance`].
+pub type BrowserInstance = NodusBrowserInstance;
 
 impl RestInstance<GlooTransport> {
     /// Builds a transport for `instance` authenticated as `token`.

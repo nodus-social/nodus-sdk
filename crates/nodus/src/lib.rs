@@ -1,31 +1,16 @@
-//! The Nodus protocol: the extensions we add on top of Mastodon.
+//! The canonical Nodus client protocol, REST/WS/SSE transports, and extensions.
 //!
-//! Two surfaces, one product. [`nodus-instance`](https://docs.rs/nodus-instance) is
-//! the compatibility floor: it speaks Mastodon 4.3 and nothing else, so a client that
-//! only knows it works against any instance in the fediverse. This crate is the
-//! ceiling: event subscriptions with semantic kinds (a like, an edit, a delete), batch
-//! requests, and the recommendation endpoints — features a plain Mastodon instance
-//! cannot offer because they need a server that understands them.
+//! Nodus is the source of truth for every capability and endpoint the SDK supports.
+//! Compatibility adapters (`nodus-mastodon`, `nodus-misskey`) build on top of this
+//! crate's shared [`rest`] transport and error/pagination primitives rather than the
+//! other way around.
 //!
-//! # Why a separate crate
+//! # Transports
 //!
-//! Keeping the extensions here means the compatibility crate cannot accidentally grow a
-//! Nodus-only assumption, and the SDK can depend on both without the browser transport
-//! pulling in recommendation shapes it may never call. The dependency direction is
-//! one-way: `nodus-protocol` may use the Mastodon model, never the reverse.
-//!
-//! # Picking a path
-//!
-//! The rule the SDK follows, and the reason [`plan`] exists: **prefer Nodus, always keep
-//! a Mastodon path.** The client asks `/api/v1/meta` once per session
-//! ([`Capabilities`]), states what a screen actually needs ([`Need`]), and [`choose`]
-//! answers with the surface to use and the one to fall back to. A capability answer that
-//! looks fine but whose endpoint fails is handled by the caller: the plan says what to
-//! try first, not what must succeed.
-//!
-//! Nothing in this crate has state or I/O. It is the vocabulary; `nodus-state` records
-//! the negotiated result, `nodus-discovery` performs the calls, and the transports in
-//! `nodus-instance` stay untouched.
+//! Default features keep this crate transport-free so `nodus-state` and
+//! `nodus-runtime` never pull in `reqwest` or `web-sys`. Enable:
+//! - `native` for [`HttpInstance`] / [`NodusHttpInstance`] over [`ReqwestTransport`];
+//! - `wasm` (on `wasm32`) for [`BrowserInstance`] / [`NodusBrowserInstance`] over [`GlooTransport`].
 
 pub mod active;
 pub mod baseline;
@@ -34,8 +19,20 @@ pub mod capabilities;
 pub mod events;
 pub mod feature;
 pub mod plan;
+pub mod rest;
 pub mod state_sync;
 pub mod unsupported;
+
+#[cfg(feature = "native")]
+pub mod native;
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+pub mod wasm;
+
+pub use nodus_client_core::model::*;
+pub use nodus_client_core::{
+    AppRegistration, Error, Instance, InstanceApi, Result, Streaming, SyncApi, actions, api, model,
+    sync_api,
+};
 
 pub use active::ActiveFeatures;
 pub use batch::{BatchCall, BatchResponse, BatchResult, Verb};
@@ -43,7 +40,16 @@ pub use capabilities::{Capabilities, Provider};
 pub use events::{Event, EventKind, Subscription};
 pub use feature::Feature;
 pub use plan::{Need, Plan, Surface, choose};
+pub use rest::{
+    DEFAULT_RETRY_AFTER_S, HttpRequest, HttpResponse, MAX_ERROR_BODY, Method, NodusInstance,
+    RestInstance, Token, Transport,
+};
 pub use state_sync::{StateSyncRequest, SyncDiff, SyncEvent, SyncRoot, SyncStatus};
+
+#[cfg(feature = "native")]
+pub use native::{HttpInstance, NodusHttpInstance, ReqwestTransport};
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+pub use wasm::{BrowserInstance, GlooTransport, NodusBrowserInstance};
 
 /// The header carrying the contract version on every Nodus call.
 pub const CONTRACT_HEADER: &str = "X-Contract-Version";

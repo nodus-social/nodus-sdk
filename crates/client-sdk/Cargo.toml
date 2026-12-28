@@ -11,10 +11,11 @@ repository.workspace = true
 # The facade owns no logic: every dependency below is re-exported so a consumer
 # can reach the pieces without adding a crate line per layer.
 [features]
-default = []
+default = ["mastodon", "misskey"]
 misskey = ["dep:nodus-misskey"]
 mastodon = ["dep:nodus-mastodon"]
-native = ["dep:reqwest"]
+native = ["dep:reqwest", "nodus-protocol/native"]
+wasm = ["nodus-protocol/wasm"]
 
 [dependencies]
 nodus-discovery = { workspace = true }
