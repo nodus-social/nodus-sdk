@@ -90,6 +90,7 @@ pub enum MediaKind {
 
 /// One attachment on a status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "MediaWire")]
 pub struct Media {
     /// Instance-local id.
     pub id: String,
@@ -127,6 +128,91 @@ pub struct Media {
 
 /// Mastodon's name for [`Media`].
 pub use Media as MediaAttachment;
+
+#[derive(Debug, Deserialize)]
+struct MediaWire {
+    id: String,
+    #[serde(rename = "type")]
+    kind: MediaKind,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    blurhash: Option<String>,
+    #[serde(default)]
+    meta_width: Option<u32>,
+    #[serde(default)]
+    meta_height: Option<u32>,
+    #[serde(default)]
+    meta: Option<MediaMetaWire>,
+    #[serde(default)]
+    sensitive: bool,
+    #[serde(default)]
+    processing_state: Option<String>,
+    #[serde(default)]
+    processing_progress: Option<u8>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MediaMetaWire {
+    #[serde(default)]
+    original: Option<MediaMetaSizeWire>,
+    #[serde(default)]
+    small: Option<MediaMetaSizeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MediaMetaSizeWire {
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+}
+
+fn positive_dim(value: Option<f64>) -> Option<u32> {
+    let raw = value?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let rounded = raw.round();
+    if rounded <= 0.0 || rounded > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(rounded as u32)
+}
+
+impl From<MediaWire> for Media {
+    fn from(wire: MediaWire) -> Self {
+        let meta = wire.meta.as_ref();
+        let meta_width = wire
+            .meta_width
+            .filter(|&w| w > 0)
+            .or_else(|| meta.and_then(|m| positive_dim(m.original.as_ref()?.width)))
+            .or_else(|| meta.and_then(|m| positive_dim(m.small.as_ref()?.width)));
+        let meta_height = wire
+            .meta_height
+            .filter(|&h| h > 0)
+            .or_else(|| meta.and_then(|m| positive_dim(m.original.as_ref()?.height)))
+            .or_else(|| meta.and_then(|m| positive_dim(m.small.as_ref()?.height)));
+
+        Self {
+            id: wire.id,
+            kind: wire.kind,
+            url: wire.url,
+            preview_url: wire.preview_url,
+            description: wire.description,
+            blurhash: wire.blurhash,
+            meta_width,
+            meta_height,
+            sensitive: wire.sensitive,
+            processing_state: wire.processing_state,
+            processing_progress: wire.processing_progress,
+        }
+    }
+}
 
 /// A poll attached to a status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -512,5 +598,94 @@ impl ProfileUpdate {
             && self.tags.is_none()
             && self.avatar_image.is_none()
             && self.header_image.is_none()
+    }
+}
+
+#[cfg(test)]
+mod media_meta_tests {
+    use super::*;
+
+    #[test]
+    fn media_reads_nested_original_dimensions() {
+        let json = serde_json::json!({
+            "id": "m1",
+            "type": "image",
+            "meta": {
+                "original": { "width": 752, "height": 1062 },
+                "small": { "width": 320, "height": 452 }
+            }
+        });
+        let media: Media = serde_json::from_value(json).expect("decode media");
+        assert_eq!(media.meta_width, Some(752));
+        assert_eq!(media.meta_height, Some(1062));
+    }
+
+    #[test]
+    fn media_falls_back_to_small_dimensions_when_original_is_absent_or_null() {
+        let absent = serde_json::json!({
+            "id": "m1",
+            "type": "image",
+            "meta": {
+                "small": { "width": 400, "height": 600 }
+            }
+        });
+        let decoded: Media = serde_json::from_value(absent).expect("decode absent");
+        assert_eq!(decoded.meta_width, Some(400));
+        assert_eq!(decoded.meta_height, Some(600));
+
+        let nulled = serde_json::json!({
+            "id": "m2",
+            "type": "image",
+            "meta": {
+                "original": null,
+                "small": { "width": 500, "height": 700 }
+            }
+        });
+        let decoded: Media = serde_json::from_value(nulled).expect("decode null");
+        assert_eq!(decoded.meta_width, Some(500));
+        assert_eq!(decoded.meta_height, Some(700));
+    }
+
+    #[test]
+    fn media_handles_float_zero_negative_and_null_dimensions() {
+        let json = serde_json::json!({
+            "id": "m3",
+            "type": "image",
+            "meta": {
+                "original": { "width": 752.0, "height": 0 }
+            }
+        });
+        let decoded: Media = serde_json::from_value(json).expect("decode float/zero");
+        assert_eq!(decoded.meta_width, Some(752));
+        assert_eq!(decoded.meta_height, None);
+
+        let negative = serde_json::json!({
+            "id": "m4",
+            "type": "image",
+            "meta": {
+                "original": { "width": -10, "height": null }
+            }
+        });
+        let decoded: Media = serde_json::from_value(negative).expect("decode negative/null");
+        assert_eq!(decoded.meta_width, None);
+        assert_eq!(decoded.meta_height, None);
+    }
+
+    #[test]
+    fn media_preserves_flat_dimensions_and_round_trips() {
+        let flat = serde_json::json!({
+            "id": "m5",
+            "type": "image",
+            "meta_width": 1062,
+            "meta_height": 1500
+        });
+        let decoded: Media = serde_json::from_value(flat).expect("decode flat");
+        assert_eq!(decoded.meta_width, Some(1062));
+        assert_eq!(decoded.meta_height, Some(1500));
+
+        let round_trip: Media =
+            serde_json::from_value(serde_json::to_value(&decoded).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(round_trip, decoded);
     }
 }
