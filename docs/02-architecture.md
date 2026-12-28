@@ -15,23 +15,26 @@ reaches everything.
 | Crate | Owns | Depends on |
 | --- | --- | --- |
 | `nodus-shared` | wire types both planes agree on (`AccountFeed`, `EventBatch`, `Meta`, contract versions) | — |
-| `nodus-client-core` | the Mastodon compatibility floor: domain types (`Status`, `Account`, `Page`, `LocalId`, …), the traits (`InstanceApi`, `SyncApi`, `Streaming`), and **one** REST implementation over a `Transport` seam with two transports — `HttpInstance` (`reqwest`, feature `native`) and `BrowserInstance` (`gloo-net`, feature `wasm`) | `serde`, `url`, `thiserror`, optional `reqwest` / `gloo-net` |
-| `nodus-protocol` | the ceiling: `/api/v1/meta` capabilities, typed event subscriptions, batch requests, and the `choose` rule ("prefer the optimized path, keep the compatible one") | `shared`, `serde`, `thiserror` |
+| `nodus-client-core` | canonical domain model (`Status`, `Account`, `Page`, `LocalId`, …), traits (`InstanceApi`, `SyncApi`, `Streaming`), profile query models, and compact DOD projections (`StatusIndexEntry`, `AccountIndexEntry`) | `serde`, `url`, `thiserror` |
+| `nodus-protocol` | canonical Nodus client & extensions: `/api/v1/meta` capabilities, `batch`, `sync_root`, `sync_diff` (native + `wasm32`), typed events, and **one** REST/WS/SSE implementation (`NodusInstance<T>`) over `Transport` (`HttpInstance` / `NodusHttpInstance` with `native`, `BrowserInstance` / `NodusBrowserInstance` with `wasm`). Default features are empty. | `client-core`, `serde`, `url`, `thiserror`, optional `reqwest` / `gloo-net`+`web-sys` |
+| `nodus-mastodon` | thin Mastodon compatibility adapter (`MastodonInstance<T>`) over `nodus-protocol`, sanitizing Nodus-only params and falling back to local DOD filter/sort | `client-core`, `nodus-protocol` |
+| `nodus-misskey` | thin Misskey compatibility adapter (`MisskeyInstance<T>`) reusing `nodus-protocol::rest` (`Token`, retry/body constants, `Transport`) | `client-core`, `nodus-protocol` |
 | `nodus-discovery` | our recommendation API transport, implementing `Discovery` | `state`, `shared` |
-| `nodus-persist` | the cache port (`Persistence`, `CacheKey`, `PersistenceError`) and `MemoryPersistence` | `state` |
-| `nodus-state` | the observed state tree and its vocabulary: `AppState`, `Handle`, `Command`, `FeedState`, `Timeline`, `TimelinePage`, `Degraded`, `Session`, `StreamState`, and the `Discovery` port | `shared`, `serde` |
-| `nodus-runtime` | the state machine `Sdk<I, D, P, C>`, `Clock`, the M0 shell (`Unavailable*`), `SdkError` | `state`, `instance-api`, `persist`, `shared` |
-| `nodus-client-sdk` | facade only: re-exports and a `prelude` | `runtime`, `state`, `persist`, `instance-api`, `discovery` (re-export only) |
+| `nodus-persist` | cache port (`Persistence`, `CacheKey`, `PersistenceError`), `MemoryPersistence`, and schema-versioned TTL-aware `VersionedPersistence<P>` | `state`, `serde` |
+| `nodus-state` | observable state tree (`AppState`, `Handle` with `batch`/`set_if_changed`/per-key subs, `VectorDiff`), `LinkedChunk`/`GapToken`, `CacheLimits`/`LruIndex`, `PaginationState`, `SendQueueState`, `SyncIndicator`, `Command`, and the `Discovery` port | `shared`, `client-core`, `nodus-protocol`, `serde` |
+| `nodus-runtime` | the state machine `Sdk<I, D, P, C>`, `WeakSdk`, `SyncService`/`Driver`/`Scheduler` (`OnlineState`, `jittered_backoff`), `Clock`, offline `SendQueue` runtime, M0 shell (`Unavailable*`), `SdkError` | `state`, `client-core`, `persist`, `discovery`, `shared` |
+| `nodus-client-sdk` | Nodus-first facade (`default = ["mastodon", "misskey"]`), `AnyInstance::for_protocol`, and re-exports | `runtime`, `state`, `persist`, `nodus-protocol`, `discovery`, optional `mastodon`/`misskey` |
 
 The arrows point one way:
 
 ```text
 nodus-client-sdk (facade) ──▶ nodus-runtime ──▶ nodus-state ──▶ nodus-shared
         │                    ├──▶ nodus-persist ──▶ nodus-state
-        │                    └──▶ nodus-client-core (traits + transports)
+        │                    └──▶ nodus-client-core (traits + DOD projections)
         ├──▶ nodus-discovery ──▶ nodus-state, nodus-shared
-        ├──▶ nodus-protocol (vocabulary only, no I/O)
-        └──▶ nodus-persist, nodus-state, nodus-client-core (re-exports only)
+        ├──▶ nodus-protocol (canonical Nodus REST/WS/SSE + extensions)
+        ├──▶ nodus-mastodon ──▶ nodus-protocol (thin compat adapter)
+        └──▶ nodus-misskey  ──▶ nodus-protocol (thin compat adapter)
 ```
 
 `persist` → `state` (not the other way) because `CacheKey::Timeline` names a
@@ -150,7 +153,12 @@ enum is the complete vocabulary:
 | `StreamChanged(StreamState)` | sets the streaming socket state |
 | `SignedIn(Session)` | stores the session; when `(host, account_id)` changes, bumps the session epoch and clears session-scoped state |
 | `SignedOut` | bumps the session epoch and clears session, capabilities, sync, stream, feed, posts, timelines, statuses, pages and accounts (one notification each field) |
-| `TimelineLoaded { which, tag, page }` | inserts/replaces one page keyed by `(which, tag)` |
+| `TimelineLoaded { which, tag, page, append }` | inserts/replaces or appends one page keyed by `(which, tag)` |
+| `TimelineHeadMerged { which, tag, page }` | merges a fresh head page without wiping scrolled history, recording a `GapToken` if disjoint |
+| `TimelineGapFilled { which, tag, gap_id, status_ids, next_cursor }` | fills a previously recorded gap and stitches adjacent chunks |
+| `TimelineLivePrepended { which, tag, status_id }` | prepends a live status id to a held timeline, skipping duplicates |
+| `PaginationChanged { kind, state }` | updates `PaginationState` (`Idle`, `LoadingFirstPage`, `LoadingMore`, `HitEnd`, `Error`) |
+| `SendQueueUpdated(SendQueueState)` | replaces the persistent offline send queue and optimistic local echoes |
 
 The async methods each perform one I/O step and then dispatch the matching
 command, so the enum describes every reachable state change even though it is not
@@ -171,17 +179,36 @@ State is a tree of `Handle<T>` — `Rc<RefCell<T>>` plus a subscriber list:
 
 ```text
 AppState
-├── session:   Handle<Option<Session>>       // host, account id, acct, scopes — never the token
-├── stream:    Handle<StreamState>           // Disconnected | Connecting | Connected | Reconnecting{attempt} | Stopped
-├── feed:      Handle<FeedState>             // items, next_cursor, generated_at, degraded, dismissed
-└── timelines: Handle<HashMap<TimelineKey, TimelinePage>>
+├── capabilities: Handle<Capabilities>
+├── session:      Handle<Option<Session>>                       // host, account id, acct, scopes — never the token
+├── sync:         Handle<Option<SyncConsent>>
+├── stream:       Handle<StreamState>                           // Disconnected | Connecting | Connected | Reconnecting{attempt} | Stopped
+├── feed:         Handle<FeedState>                             // items, next_cursor, generated_at, degraded, dismissed
+├── posts:        Handle<PostFeedState>
+├── timelines:    Handle<HashMap<TimelineKey, TimelinePage>>    // status ids, max_id, LinkedChunk gaps
+├── pages:        Handle<HashMap<PageKind, PageEntry>>
+├── paginators:   Handle<HashMap<PageKind, PaginationState>>
+├── statuses:     Handle<HashMap<String, Status>>               // LRU-bounded entity store
+├── accounts:     Handle<HashMap<String, Account>>              // LRU-bounded entity store
+└── send_queue:   Handle<SendQueueState>                        // persistent FIFO queue + local echoes
 ```
 
 - `TimelineKey` is `(Timeline, Option<String>)`, where `Timeline` is `Home`,
-  `Local`, `Federated` or `Tag`; `TimelineRequest::<'_>::key()` builds it, so "tag
-  timeline without a tag" is unrepresentable rather than a runtime check.
-- `TimelinePage` is `status_ids` plus `max_id` — ids and a cursor, not status
-  bodies. Bodies live in the `Statuses` cache slot.
+  `Local`, `Federated`, `Tag`, `Account(String)` or `List(String)`;
+  `TimelineRequest::<'_>::key()` builds it, so "tag timeline without a tag" is
+  unrepresentable rather than a runtime check.
+- `TimelinePage` holds `status_ids`, `max_id`, and `gaps: Vec<GapToken>` — ids,
+  cursors, and gap markers backed by `LinkedChunk`, never status bodies. Bodies
+  live in the LRU-bounded `statuses` store (`CacheLimits`).
+- `Handle<T>` supports `batch` (RAII notification coalescing across multi-step
+  updates), `set_if_changed`, `subscribe_key`, and `subscribe_key_diffs`
+  (`VectorDiff`), avoiding whole-app invalidations. `AppState::batch` coalesces
+  across `statuses`, `accounts`, `pages`, `timelines`, `paginators`, and
+  `send_queue`.
+- `WeakSdk` (`Sdk::downgrade`) breaks `Rc<Sdk>` cycles inside long-lived browser
+  callbacks (stream sinks, timers), while `SyncService` + `Driver` + `SyncIndicator`
+  coordinate offline pauses, jittered exponential backoff, auth-expiry halts, and
+  show/hide indicator hysteresis.
 - `FeedState::visible()` is the render path: `items` minus `dismissed`. Ordering is
   the server's; the client only filters.
 - `Degraded` (`ColdStart`, `StaleSimilarity`, `NoServerSync`) is parsed from the

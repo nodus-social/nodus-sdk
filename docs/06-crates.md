@@ -1,7 +1,9 @@
 # Crate layout
 
-The repository is one dependency direction: adapters point at the shared model,
-the client runtime points at the model, and no adapter depends on the web client.
+The repository follows a single Nodus-first dependency direction: `nodus-protocol`
+owns the canonical HTTP/WS/SSE transports and Nodus endpoints, compatibility adapters
+(`nodus-mastodon`, `nodus-misskey`) build on top of `nodus-protocol`, and no crate
+depends on a UI framework.
 
 ```text
 Clients (web, mobile, desktop, bots)
@@ -9,36 +11,53 @@ Clients (web, mobile, desktop, bots)
         ▼
 nodus-client-sdk  ──►  nodus-runtime  ──►  nodus-state  ──►  nodus-shared
         │                  │
-        │                  └──► nodus-persist
+        │                  ├──► nodus-persist
+        │                  └──► nodus-discovery
         │
-        └──► nodus-client-core   (model, traits, commands)
+        └──► nodus-protocol (canonical Nodus REST/WS/SSE + extensions; default features empty)
                    ▲       ▲
                    │       │
-            nodus-mastodon  nodus-misskey
+            nodus-mastodon  nodus-misskey   (thin adapters; zero downgrade)
+                   │       │
+                   └───┬───┘
+                       ▼
+                nodus-client-core   (model, traits, commands, DOD projections)
 ```
 
 | Crate | Depends on | Responsibility |
 | --- | --- | --- |
 | `nodus-shared` | nothing | Wire contract for the Nodus recommendation API. |
-| `nodus-client-core` | nothing but serde/url | Canonical client model (`Actor`, `Post`, `Emoji`, `Media`), `InstanceApi`, `SyncApi`, command vocabulary. Mastodon names are aliases. |
-| `nodus-mastodon` | client-core | Mastodon REST compatibility and native/browser transports. |
-| `nodus-misskey` | client-core | Misskey REST compatibility mapped onto the core traits. |
-| `nodus-state` | client-core, shared | Observed state tree and commands. |
-| `nodus-runtime` | state, persist, discovery | The `Sdk<I, D, P, C>` state machine and shells. |
-| `nodus-client-sdk` | runtime, optional adapters | The client entry point and feature gate for Mastodon and Misskey. |
-| `nodus-discovery` | state/shared | Nodus recommendation API transport. |
-| `nodus-persist` | client-core | Cache port and memory implementation. |
+| `nodus-client-core` | serde, url | Canonical client model (`Account`, `Status`, `Emoji`, `Media`), `InstanceApi`, `SyncApi`, profile query models, compact DOD index projections (`StatusIndexEntry`, `AccountIndexEntry`). |
+| `nodus-protocol` | client-core, url, optional reqwest / gloo-net+web-sys | Canonical Nodus client (`NodusInstance<T>`, `NodusHttpInstance`, `NodusBrowserInstance`), pagination/error primitives, `capabilities`/`batch`/`sync_root`/`sync_diff` (native + `wasm32`), typed events. Empty default features. |
+| `nodus-mastodon` | client-core, nodus-protocol | Thin Mastodon adapter (`MastodonInstance<T>`): sanitizes Nodus-only params (`only_replies`, `sort`, `offset:`) and falls back to local DOD filter/sort projections. |
+| `nodus-misskey` | client-core, nodus-protocol | Thin Misskey adapter (`MisskeyInstance<T>`, `MisskeyHttpInstance`, `MisskeyBrowserInstance`) reusing `nodus-protocol::rest` (`Token`, retry/body constants, `Transport`). |
+| `nodus-state` | client-core, nodus-protocol, shared | Observed state tree (`AppState`, `Handle` batching/key-subs, `VectorDiff`), `LinkedChunk`/`GapToken`, `CacheLimits`/`LruIndex`, `PaginationState`, `SendQueueState`, `SyncIndicator`. |
+| `nodus-runtime` | state, persist, discovery | `Sdk<I, D, P, C>`, `WeakSdk`, `SyncService`/`Driver`/`Scheduler` (with `OnlineState` and jittered backoff), offline `SendQueue` runtime, and shells. |
+| `nodus-client-sdk` | runtime, nodus-protocol, optional adapters | Nodus-first facade exporting `AnyInstance::for_protocol` and re-exporting transports/adapters. |
+| `nodus-discovery` | state, shared | Nodus recommendation API transport. |
+| `nodus-persist` | state, serde | Cache port (`Persistence`, `CacheKey`), `MemoryPersistence`, and schema-versioned TTL-aware `VersionedPersistence<P>`. |
 
 ## Feature gates
 
-`nodus-client-sdk` defaults to no protocol adapter. A client enables what it talks to:
+`nodus-client-sdk` defaults to **both** compatibility adapters so external client
+authors get full Nodus + Mastodon + Misskey support out of the box:
 
 ```toml
-nodus-client-sdk = { path = "../sdk/crates/client-sdk", features = ["mastodon"] }
+# Full Nodus + Mastodon + Misskey (default)
+nodus-client-sdk = { path = "../sdk/crates/client-sdk" }
+
+# Lean Nodus-only build
+nodus-client-sdk = { path = "../sdk/crates/client-sdk", default-features = false }
 ```
 
-- `mastodon`: `nodus-mastodon` + `nodus_client_sdk::mastodon`.
-- `misskey`: `nodus-misskey` + `nodus_client_sdk::misskey`.
+- `default = ["mastodon", "misskey"]`.
+- `mastodon`: enables `nodus-mastodon` and `AnyInstance::Mastodon` / `nodus_client_sdk::mastodon`.
+- `misskey`: enables `nodus-misskey` and `AnyInstance::Misskey` / `nodus_client_sdk::misskey`.
+- `native`: enables `reqwest` and `nodus-protocol/native` (`HttpInstance`, `NodusHttpInstance`, `NodusClient`).
+- `wasm`: enables `nodus-protocol/wasm` (`BrowserInstance`, `NodusBrowserInstance`).
+
+`nodus-protocol` itself has **empty default features** so `nodus-state` and
+`nodus-runtime` never pull in `reqwest` or `web-sys`.
 
 ## Why `nodus-client-core` and not `nodus-core`
 

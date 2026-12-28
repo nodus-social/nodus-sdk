@@ -22,23 +22,40 @@ for the browser, once for the sync worker) and drift.
 | --- | --- |
 | `nodus-shared` | Wire contract with our recommendation API (`AccountFeed`, `EventBatch`, `Meta`, errors). No I/O, no async, compiles for `wasm32` and `x86_64`. |
 | `nodus-client-core` | Implementation-agnostic model (`Actor`, `Post`, `Notification`, `Page`, …), the `InstanceApi`/`SyncApi` traits, and the command vocabulary. Mastodon's `Account`/`Status` names remain aliases. |
-| `nodus-mastodon` | Mastodon REST compatibility (`/api/v1`, `/api/v2`) plus native and browser transports. |
-| `nodus-misskey` | Misskey compatibility mapped onto the same core traits. |
-| `nodus-protocol` | The Nodus extensions on top of Mastodon: capability negotiation, event subscriptions with semantic kinds, batch requests. No I/O, no state. |
-| `nodus-client-sdk` | The state machine: [`Sdk<I, D, P, C>`], [`AppState`], [`Command`], and the ports it runs on. |
+| `nodus-protocol` | Canonical Nodus client protocol, REST/WS/SSE transports (`NodusInstance<T>`, `NodusHttpInstance`, `NodusBrowserInstance`), capability negotiation, batch requests, state sync, and typed events. Empty default features keep state crates transport-free. |
+| `nodus-mastodon` | Thin Mastodon REST compatibility adapter (`MastodonInstance<T>`) built on `nodus-protocol`, sanitizing Nodus-only params and falling back to local DOD filter/sort projections. |
+| `nodus-misskey` | Thin Misskey API compatibility adapter (`MisskeyInstance<T>`, `MisskeyHttpInstance`, `MisskeyBrowserInstance`) built on `nodus-protocol::rest`. |
+| `nodus-persist` | Cache port (`Persistence`, `CacheKey`), `MemoryPersistence`, and schema-versioned TTL-aware `VersionedPersistence<P>`. |
+| `nodus-state` | Observable state tree (`AppState`, `Handle` with `batch`/`set_if_changed`/per-key subs, `VectorDiff`), `LinkedChunk`/`GapToken`, bounded LRU `CacheLimits`, `PaginationState`, `SendQueueState`, and `SyncIndicator`. |
+| `nodus-runtime` | The state machine (`Sdk<I, D, P, C>`, `WeakSdk`), `SyncService`/`Driver`/`Scheduler` (with `OnlineState` and jittered backoff), and offline `SendQueue` runtime. |
+| `nodus-client-sdk` | Nodus-first facade (`default = ["mastodon", "misskey"]`, `default-features = false` for Nodus-only), `AnyInstance::for_protocol`, and re-exports. |
 
-## Two surfaces, one client
+## Nodus-first, with Mastodon & Misskey adapters
 
-`nodus-mastodon` is the **compatibility floor**: it speaks Mastodon 4.3 and nothing
-else, so the client works against any instance in the fediverse. `nodus-protocol` is the
-**ceiling**: what our own server adds (typed events for likes and edits, batch requests,
-recommendations).
+`nodus-protocol` is the **source of truth** for HTTP/WS/SSE transports, pagination,
+error mapping, and every endpoint Nodus supports (including native and `wasm32`
+`capabilities`, `batch`, `sync_root`, and `sync_diff`). Both `nodus-mastodon` and
+`nodus-misskey` are thin compatibility adapters built on top of `nodus-protocol`
+with zero functionality downgrade:
 
-The rule the SDK follows is *prefer the optimized path, always keep the compatible one*:
-the client reads `/api/v1/meta` once per session into `Capabilities`, states what a screen
-needs (`Need::none().events().batch()`), and `choose` answers with the surface to use plus
-the fallback that always works. A screen never mixes the two — half-conditional state is
-worse than one round trip.
+- **Nodus (`NodusInstance<T>`)**: full server-side SQL profile post/follow filtering, sorting, offset cursors, batch calls, state sync, and capabilities.
+- **Mastodon (`MastodonInstance<T>`)**: strips Nodus-only query params (`only_replies`, `sort`, `offset:`) so plain Mastodon servers never return HTTP 400, and applies compact DOD local filter/sort fallback so callers keep working filters and sorting.
+- **Misskey (`MisskeyInstance<T>`)**: reuses `nodus-protocol::rest` (`Token`, `DEFAULT_RETRY_AFTER_S`, `MAX_ERROR_BODY`, `Transport`) and exposes `Capabilities::misskey()`, `MisskeyHttpInstance`, and `MisskeyBrowserInstance`.
+- **`AnyInstance<T>`**: always-compiled Nodus-first polymorphic transport (`AnyInstance::for_protocol(proto, instance, token, transport)`).
+
+Default `nodus-client-sdk` features enable both adapters (`default = ["mastodon", "misskey"]`)
+so external client authors get full fediverse compatibility out of the box; pass
+`default-features = false` for a lean Nodus-only build.
+
+## State-machine maturity (`matrix-rust-sdk` parity)
+
+- **`LinkedChunk` & `GapToken`**: `TimelinePage::merge_head` preserves scrolled history, stitches overlapping refreshes seamlessly, records explicit gaps when disjoint, and fills gaps via `Sdk::fill_timeline_gap`.
+- **Bounded LRU caches**: `CacheLimits`, `LruIndex`, and `Sdk::evict_caches` cap unpinned pages, statuses, and accounts while pinning active timelines and open pages.
+- **Coalesced reactive diffs**: `Handle::batch`, `Handle::set_if_changed`, `AppState::batch`, `Handle::subscribe_key`, `Handle::subscribe_key_diffs`, and `VectorDiff` prevent redundant whole-app repaints.
+- **First-class pagination & dedup**: `PaginationState`, `Sdk::paginate_next`, and SDK-owned `in_flight_pages` / `in_flight_timelines` RAII drop guards eliminate duplicate bridge requests.
+- **Persistent offline `SendQueue`**: `SendErrorKind` (`Transient`/`Permanent`), exponential backoff, `wedged` queue blocking, dependent-action parent rewriting (`parent_txn_id`), cascading `abort_with_dependents`, `unwedge`, flush concurrency guard, and remote-echo reconciliation.
+- **Versioned cache & sync lifecycle**: `VersionedPersistence<P>` (`CacheEnvelope` schema version + TTL + corrupt eviction), `SyncService` + `OnlineState` + `jittered_backoff`, `SyncIndicator` show/hide hysteresis, and `WeakSdk` (`Sdk::downgrade`) to prevent `Rc` callback cycles.
+- **Data-oriented projections**: compact `StatusIndexEntry` and bitflag `AccountIndexEntry` drive local filter/sort (`project_{status,account}_indices`) without cloning entities.
 
 ## Ports (traits) and generics
 
@@ -78,10 +95,18 @@ State is a tree of `Handle<T>` — `Rc<RefCell<T>>` plus a subscriber list:
 
 ```text
 AppState
-├── session:  Handle<Option<Session>>       // host, account id, acct, scopes — never the token
-├── stream:   Handle<StreamState>           // Disconnected | Connecting | Connected | Reconnecting{..} | Stopped
-├── feed:     Handle<FeedState>             // items, cursor, generated_at, degraded, dismissed
-└── timelines:Handle<HashMap<TimelineKey, TimelinePage>>
+├── capabilities: Handle<Capabilities>
+├── session:      Handle<Option<Session>>                       // host, account id, acct, scopes — never the token
+├── sync:         Handle<Option<SyncConsent>>
+├── stream:       Handle<StreamState>                           // Disconnected | Connecting | Connected | Reconnecting{..} | Stopped
+├── feed:         Handle<FeedState>                             // items, cursor, generated_at, degraded, dismissed
+├── posts:        Handle<PostFeedState>
+├── timelines:    Handle<HashMap<TimelineKey, TimelinePage>>    // status ids, cursor, LinkedChunk gaps
+├── pages:        Handle<HashMap<PageKind, PageEntry>>
+├── paginators:   Handle<HashMap<PageKind, PaginationState>>
+├── statuses:     Handle<HashMap<String, Status>>               // LRU-bounded entity store
+├── accounts:     Handle<HashMap<String, Account>>              // LRU-bounded entity store
+└── send_queue:   Handle<SendQueueState>                        // persistent FIFO queue + local echoes
 ```
 
 Rules that keep it honest:
@@ -107,8 +132,8 @@ plain path dependencies:
 
 ```toml
 nodus-shared      = { path = "../sdk/crates/shared",      version = "0.1.0" }
-nodus-client-sdk  = { path = "../sdk/crates/client-sdk",  version = "0.1.0" }
-nodus-mastodon    = { path = "../sdk/crates/mastodon",    version = "0.1.0" }
+nodus-protocol    = { path = "../sdk/crates/nodus",       version = "0.1.0" } # add features = ["native"] or ["wasm"]
+nodus-client-sdk  = { path = "../sdk/crates/client-sdk",  version = "0.1.0" } # default = ["mastodon", "misskey"]
 ```
 
 Why paths and not `git = "https://…"`:
@@ -128,11 +153,14 @@ pinning and versioning rules that already cover that case.
 ## Building
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p nodus-client-sdk --features native
-cargo clippy -p nodus-client-sdk --features native --all-targets -- -D warnings
-cargo check --workspace --target wasm32-unknown-unknown
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-client-sdk --no-default-features --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-protocol --features wasm --target wasm32-unknown-unknown -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-mastodon --features wasm --target wasm32-unknown-unknown -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-misskey --features wasm --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace --all-features
 ```
 
 The `wasm32` check matters: this repository is compiled for both targets, and a
