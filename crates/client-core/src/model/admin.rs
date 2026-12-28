@@ -255,263 +255,6 @@ pub struct DomainBlock {
     pub public_comment: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_topology_node_without_an_answer_is_dead() {
-        let topology: Topology = serde_json::from_value(serde_json::json!({
-            "version": "0.1.0",
-            "nodes": [
-                {
-                    "name": "api",
-                    "transport": "unix",
-                    "endpoint": "/run/nodus/api.sock",
-                    "status": "healthy",
-                    "version": "0.1.0",
-                    "uptime_seconds": 90,
-                    "cpu_usage_percent": 1.5,
-                    "rss_bytes": 4096,
-                    "latency_ms": 2,
-                    "version_mismatch": false
-                },
-                {
-                    "name": "scan",
-                    "transport": "http",
-                    "endpoint": "http://10.0.1.4:50051",
-                    "status": "dead",
-                    "uptime_seconds": 0,
-                    "cpu_usage_percent": 0.0,
-                    "rss_bytes": 0,
-                    "latency_ms": 250,
-                    "last_seen_at": "2026-05-01T00:00:00Z",
-                    "last_error": "connection refused"
-                }
-            ]
-        }))
-        .expect("a topology decodes");
-        assert_eq!(topology.nodes.len(), 2);
-        assert!(topology.nodes[0].is_up());
-        assert_eq!(topology.nodes[0].queue_depth, None);
-        assert!(!topology.nodes[1].is_up());
-        assert_eq!(topology.nodes[1].status, NodeStatus::Dead);
-        assert_eq!(
-            topology.nodes[1].last_error.as_deref(),
-            Some("connection refused")
-        );
-    }
-
-    #[test]
-    fn a_log_entry_compares_its_own_level() {
-        let entry = NodeLog {
-            timestamp: "2026-05-01T00:00:00Z".to_owned(),
-            level: "warn".to_owned(),
-            target: "nodus_server".to_owned(),
-            message: "slow".to_owned(),
-        };
-        assert!(entry.at_least("info"));
-        assert!(entry.at_least("warn"));
-        assert!(!entry.at_least("error"));
-    }
-
-    #[test]
-    fn an_account_without_a_domain_is_local() {
-        let account: AdminAccount = serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "username": "ada",
-            "confirmed": true,
-            "approved": true,
-        }))
-        .unwrap();
-        assert_eq!(account.domain, None);
-        assert_eq!(account.standing(), "confirmed");
-    }
-
-    #[test]
-    fn standing_reports_the_most_severe_flag() {
-        let mut account: AdminAccount = serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "username": "ada",
-        }))
-        .unwrap();
-        assert_eq!(account.standing(), "unconfirmed");
-        account.suspended = true;
-        assert_eq!(account.standing(), "suspended");
-    }
-
-    #[test]
-    fn a_report_without_statuses_still_parses() {
-        let report: Report = serde_json::from_value(serde_json::json!({
-            "id": "9",
-            "comment": "spam",
-        }))
-        .unwrap();
-        assert_eq!(report.statuses, Vec::new());
-        assert!(!report.action_taken);
-    }
-
-    #[test]
-    fn a_report_carries_its_statuses_and_handling() {
-        let report: Report = serde_json::from_value(serde_json::json!({
-            "id": "9",
-            "state": "resolved",
-            "category": "spam",
-            "comment": "repeated promotion",
-            "rule_ids": ["1", "4"],
-            "action_taken": true,
-            "action_taken_note": "silenced",
-            "action_taken_at": "2024-05-01T10:00:00Z",
-            "action_taken_by": { "id": "7", "acct": "mod" },
-            "assigned_account_id": "7",
-            "created_at": "2024-05-01T09:00:00Z",
-            "updated_at": "2024-05-01T10:00:00Z",
-            "reporter": { "id": "3", "acct": "ada" },
-            "target_account": { "id": "4", "acct": "spam@elsewhere" },
-            "statuses": [
-                {
-                    "id": "100",
-                    "created_at": "2024-04-30T08:00:00Z",
-                    "visibility": "public",
-                    "account": { "id": "4", "acct": "spam@elsewhere" },
-                    "content": "buy things"
-                }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(report.state, "resolved");
-        assert_eq!(report.rule_ids, ["1", "4"]);
-        assert_eq!(report.statuses.len(), 1);
-        assert_eq!(report.statuses[0].id, "100");
-        assert_eq!(
-            report
-                .action_taken_by
-                .as_ref()
-                .map(|account| account.acct.as_str()),
-            Some("mod")
-        );
-        assert!(report.assigned_account.is_none());
-    }
-
-    #[test]
-    fn an_account_detail_keeps_its_notes_and_flags() {
-        let detail: AccountDetail = serde_json::from_str(
-            r#"{
-                "id": "4",
-                "username": "spam",
-                "domain": "elsewhere",
-                "approved": true,
-                "admin": false,
-                "open_reports": 2,
-                "notes_count": 1,
-                "created_at": "2024-01-01T00:00:00Z",
-                "account": { "id": "4", "acct": "spam@elsewhere" },
-                "notes": [
-                    {
-                        "id": "n1",
-                        "account_id": "4",
-                        "author_id": "7",
-                        "author_username": "mod",
-                        "body": "warned",
-                        "created_at": "2024-05-01T00:00:00Z"
-                    }
-                ],
-                "flags": [
-                    {
-                        "id": "f1",
-                        "reason": "nsfw",
-                        "severity": "sensitive",
-                        "labels": ["nsfw"],
-                        "score": 0.93,
-                        "state": "open",
-                        "created_at": "2024-05-01T00:00:00Z"
-                    }
-                ],
-                "reports_against": 1
-            }"#,
-        )
-        .expect("the detail payload parses");
-        assert_eq!(detail.notes.len(), 1);
-        assert_eq!(detail.notes[0].body, "warned");
-        assert_eq!(detail.account.notes_count, 1);
-        assert_eq!(detail.account.username, "spam");
-        assert_eq!(detail.reports_against, 1);
-        assert_eq!(detail.flags.len(), 1);
-        assert_eq!(detail.flags[0].severity, ScanSeverity::Sensitive);
-        assert!(detail.flags[0].score.is_some());
-        assert!(!detail.account.suspended);
-    }
-
-    #[test]
-    fn a_scanner_keeps_the_rules_that_judge_it() {
-        let scanner: Scanner = serde_json::from_value(serde_json::json!({
-            "id": "s1",
-            "name": "clip",
-            "kind": "video",
-            "endpoint": "https://scan.example",
-            "enabled": true,
-            "contract": 2,
-            "labels": ["nsfw", "gore"],
-            "manifest": { "nsfw": "float32" },
-            "timeout_ms": 8000,
-            "rules": [
-                { "id": "r1", "label": "nsfw", "threshold": 0.8, "severity": "block" },
-                { "id": "r2", "label": "gore", "threshold": 0.5, "severity": "flag" }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(scanner.kind, ScannerKind::Video);
-        assert_eq!(scanner.rules.len(), 2);
-        assert_eq!(scanner.rules[0].severity, ScanSeverity::Block);
-        assert!(scanner.asset_id.is_none());
-    }
-
-    #[test]
-    fn debug_redacts_the_new_scanner_secret() {
-        let scanner = NewScanner {
-            secret: Some("super-secret-scanner-secret".to_owned()),
-            ..NewScanner::new("clip", ScannerKind::Video, "https://scan.example")
-        };
-        let rendered = format!("{scanner:?}");
-        assert!(!rendered.contains("super-secret-scanner-secret"));
-        assert!(rendered.contains("<redacted>"));
-        assert!(rendered.contains("clip"));
-        assert!(rendered.contains("https://scan.example"));
-    }
-
-    #[test]
-    fn a_flag_defaults_to_unjudged() {
-        let flag: ScanFlag = serde_json::from_value(serde_json::json!({
-            "id": "f1",
-            "scan_id": "sc1",
-            "reason": "nsfw",
-            "labels": ["nsfw"],
-            "severity": "flag",
-        }))
-        .unwrap();
-        assert_eq!(flag.state, FlagState::Open);
-        assert_eq!(flag.severity, ScanSeverity::Flag);
-        assert!(flag.score.is_none());
-        assert!(flag.account_id.is_none());
-    }
-
-    #[test]
-    fn a_measure_accepts_a_missing_previous_total() {
-        let measures: Vec<AdminMeasure> = serde_json::from_value(serde_json::json!([
-            {
-                "key": "new_users",
-                "total": 12,
-                "previous_total": null,
-                "data": [{ "date": "2024-05-01", "value": 3 }]
-            }
-        ]))
-        .unwrap();
-        assert_eq!(measures[0].total.as_deref(), Some("12"));
-        assert_eq!(measures[0].previous_total, None);
-        assert_eq!(measures[0].data[0].value, "3");
-    }
-}
-
 /// Which administrative actions to put in one page of the audit log.
 ///
 /// Every field is optional and every absent one means "do not narrow": the log is a
@@ -1470,5 +1213,262 @@ fn rank(level: &str) -> u8 {
         "warn" => 3,
         "error" => 4,
         _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_topology_node_without_an_answer_is_dead() {
+        let topology: Topology = serde_json::from_value(serde_json::json!({
+            "version": "0.1.0",
+            "nodes": [
+                {
+                    "name": "api",
+                    "transport": "unix",
+                    "endpoint": "/run/nodus/api.sock",
+                    "status": "healthy",
+                    "version": "0.1.0",
+                    "uptime_seconds": 90,
+                    "cpu_usage_percent": 1.5,
+                    "rss_bytes": 4096,
+                    "latency_ms": 2,
+                    "version_mismatch": false
+                },
+                {
+                    "name": "scan",
+                    "transport": "http",
+                    "endpoint": "http://10.0.1.4:50051",
+                    "status": "dead",
+                    "uptime_seconds": 0,
+                    "cpu_usage_percent": 0.0,
+                    "rss_bytes": 0,
+                    "latency_ms": 250,
+                    "last_seen_at": "2026-05-01T00:00:00Z",
+                    "last_error": "connection refused"
+                }
+            ]
+        }))
+        .expect("a topology decodes");
+        assert_eq!(topology.nodes.len(), 2);
+        assert!(topology.nodes[0].is_up());
+        assert_eq!(topology.nodes[0].queue_depth, None);
+        assert!(!topology.nodes[1].is_up());
+        assert_eq!(topology.nodes[1].status, NodeStatus::Dead);
+        assert_eq!(
+            topology.nodes[1].last_error.as_deref(),
+            Some("connection refused")
+        );
+    }
+
+    #[test]
+    fn a_log_entry_compares_its_own_level() {
+        let entry = NodeLog {
+            timestamp: "2026-05-01T00:00:00Z".to_owned(),
+            level: "warn".to_owned(),
+            target: "nodus_server".to_owned(),
+            message: "slow".to_owned(),
+        };
+        assert!(entry.at_least("info"));
+        assert!(entry.at_least("warn"));
+        assert!(!entry.at_least("error"));
+    }
+
+    #[test]
+    fn an_account_without_a_domain_is_local() {
+        let account: AdminAccount = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "username": "ada",
+            "confirmed": true,
+            "approved": true,
+        }))
+        .unwrap();
+        assert_eq!(account.domain, None);
+        assert_eq!(account.standing(), "confirmed");
+    }
+
+    #[test]
+    fn standing_reports_the_most_severe_flag() {
+        let mut account: AdminAccount = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "username": "ada",
+        }))
+        .unwrap();
+        assert_eq!(account.standing(), "unconfirmed");
+        account.suspended = true;
+        assert_eq!(account.standing(), "suspended");
+    }
+
+    #[test]
+    fn a_report_without_statuses_still_parses() {
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "id": "9",
+            "comment": "spam",
+        }))
+        .unwrap();
+        assert_eq!(report.statuses, Vec::new());
+        assert!(!report.action_taken);
+    }
+
+    #[test]
+    fn a_report_carries_its_statuses_and_handling() {
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "id": "9",
+            "state": "resolved",
+            "category": "spam",
+            "comment": "repeated promotion",
+            "rule_ids": ["1", "4"],
+            "action_taken": true,
+            "action_taken_note": "silenced",
+            "action_taken_at": "2024-05-01T10:00:00Z",
+            "action_taken_by": { "id": "7", "acct": "mod" },
+            "assigned_account_id": "7",
+            "created_at": "2024-05-01T09:00:00Z",
+            "updated_at": "2024-05-01T10:00:00Z",
+            "reporter": { "id": "3", "acct": "ada" },
+            "target_account": { "id": "4", "acct": "spam@elsewhere" },
+            "statuses": [
+                {
+                    "id": "100",
+                    "created_at": "2024-04-30T08:00:00Z",
+                    "visibility": "public",
+                    "account": { "id": "4", "acct": "spam@elsewhere" },
+                    "content": "buy things"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(report.state, "resolved");
+        assert_eq!(report.rule_ids, ["1", "4"]);
+        assert_eq!(report.statuses.len(), 1);
+        assert_eq!(report.statuses[0].id, "100");
+        assert_eq!(
+            report
+                .action_taken_by
+                .as_ref()
+                .map(|account| account.acct.as_str()),
+            Some("mod")
+        );
+        assert!(report.assigned_account.is_none());
+    }
+
+    #[test]
+    fn an_account_detail_keeps_its_notes_and_flags() {
+        let detail: AccountDetail = serde_json::from_str(
+            r#"{
+                "id": "4",
+                "username": "spam",
+                "domain": "elsewhere",
+                "approved": true,
+                "admin": false,
+                "open_reports": 2,
+                "notes_count": 1,
+                "created_at": "2024-01-01T00:00:00Z",
+                "account": { "id": "4", "acct": "spam@elsewhere" },
+                "notes": [
+                    {
+                        "id": "n1",
+                        "account_id": "4",
+                        "author_id": "7",
+                        "author_username": "mod",
+                        "body": "warned",
+                        "created_at": "2024-05-01T00:00:00Z"
+                    }
+                ],
+                "flags": [
+                    {
+                        "id": "f1",
+                        "reason": "nsfw",
+                        "severity": "sensitive",
+                        "labels": ["nsfw"],
+                        "score": 0.93,
+                        "state": "open",
+                        "created_at": "2024-05-01T00:00:00Z"
+                    }
+                ],
+                "reports_against": 1
+            }"#,
+        )
+        .expect("the detail payload parses");
+        assert_eq!(detail.notes.len(), 1);
+        assert_eq!(detail.notes[0].body, "warned");
+        assert_eq!(detail.account.notes_count, 1);
+        assert_eq!(detail.account.username, "spam");
+        assert_eq!(detail.reports_against, 1);
+        assert_eq!(detail.flags.len(), 1);
+        assert_eq!(detail.flags[0].severity, ScanSeverity::Sensitive);
+        assert!(detail.flags[0].score.is_some());
+        assert!(!detail.account.suspended);
+    }
+
+    #[test]
+    fn a_scanner_keeps_the_rules_that_judge_it() {
+        let scanner: Scanner = serde_json::from_value(serde_json::json!({
+            "id": "s1",
+            "name": "clip",
+            "kind": "video",
+            "endpoint": "https://scan.example",
+            "enabled": true,
+            "contract": 2,
+            "labels": ["nsfw", "gore"],
+            "manifest": { "nsfw": "float32" },
+            "timeout_ms": 8000,
+            "rules": [
+                { "id": "r1", "label": "nsfw", "threshold": 0.8, "severity": "block" },
+                { "id": "r2", "label": "gore", "threshold": 0.5, "severity": "flag" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(scanner.kind, ScannerKind::Video);
+        assert_eq!(scanner.rules.len(), 2);
+        assert_eq!(scanner.rules[0].severity, ScanSeverity::Block);
+        assert!(scanner.asset_id.is_none());
+    }
+
+    #[test]
+    fn debug_redacts_the_new_scanner_secret() {
+        let scanner = NewScanner {
+            secret: Some("super-secret-scanner-secret".to_owned()),
+            ..NewScanner::new("clip", ScannerKind::Video, "https://scan.example")
+        };
+        let rendered = format!("{scanner:?}");
+        assert!(!rendered.contains("super-secret-scanner-secret"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("clip"));
+        assert!(rendered.contains("https://scan.example"));
+    }
+
+    #[test]
+    fn a_flag_defaults_to_unjudged() {
+        let flag: ScanFlag = serde_json::from_value(serde_json::json!({
+            "id": "f1",
+            "scan_id": "sc1",
+            "reason": "nsfw",
+            "labels": ["nsfw"],
+            "severity": "flag",
+        }))
+        .unwrap();
+        assert_eq!(flag.state, FlagState::Open);
+        assert_eq!(flag.severity, ScanSeverity::Flag);
+        assert!(flag.score.is_none());
+        assert!(flag.account_id.is_none());
+    }
+
+    #[test]
+    fn a_measure_accepts_a_missing_previous_total() {
+        let measures: Vec<AdminMeasure> = serde_json::from_value(serde_json::json!([
+            {
+                "key": "new_users",
+                "total": 12,
+                "previous_total": null,
+                "data": [{ "date": "2024-05-01", "value": 3 }]
+            }
+        ]))
+        .unwrap();
+        assert_eq!(measures[0].total.as_deref(), Some("12"));
+        assert_eq!(measures[0].previous_total, None);
+        assert_eq!(measures[0].data[0].value, "3");
     }
 }

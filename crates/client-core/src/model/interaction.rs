@@ -323,65 +323,6 @@ pub struct SearchResults {
     pub hashtags: Vec<Tag>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unknown_attachment_kind_survives_parsing() {
-        let json = serde_json::json!({ "id": "1", "type": "hologram" });
-        let media: MediaAttachment = serde_json::from_value(json).expect("media");
-        assert_eq!(media.kind, MediaKind::Unknown);
-    }
-
-    #[test]
-    fn a_status_without_any_of_the_new_fields_still_parses() {
-        let json = serde_json::json!({
-            "id": "1",
-            "created_at": "2024-01-01T00:00:00Z",
-            "visibility": "public",
-            "account": {
-                "id": "9", "acct": "a@b", "display_name": "A",
-                "note": "", "avatar": "", "header": "",
-                "bot": false, "locked": false,
-                "followers_count": 0, "following_count": 0, "statuses_count": 0
-            }
-        });
-        let status: Status = serde_json::from_value(json).expect("status");
-        assert_eq!(status.media_attachments, Vec::<MediaAttachment>::new());
-        assert!(status.poll.is_none());
-        assert_eq!(status.spoiler_text, "");
-    }
-
-    #[test]
-    fn poll_votes_round_trip_through_the_own_votes_list() {
-        let poll = Poll {
-            id: "1".to_owned(),
-            expires_at: None,
-            expired: false,
-            multiple: true,
-            votes_count: 3,
-            voters_count: Some(2),
-            voted: true,
-            own_votes: vec![0, 2],
-            options: vec![
-                PollOption {
-                    title: "a".to_owned(),
-                    votes_count: Some(1),
-                },
-                PollOption {
-                    title: "b".to_owned(),
-                    votes_count: None,
-                },
-            ],
-            emojis: Vec::new(),
-        };
-        let json = serde_json::to_string(&poll).expect("json");
-        let back: Poll = serde_json::from_str(&json).expect("parse");
-        assert_eq!(back, poll);
-    }
-}
-
 /// What an account may change about its own profile.
 ///
 /// Every field is optional and omitted fields are left alone: the wire treats an absent
@@ -688,5 +629,64 @@ mod media_meta_tests {
             serde_json::from_value(serde_json::to_value(&decoded).expect("serialize"))
                 .expect("deserialize");
         assert_eq!(round_trip, decoded);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_attachment_kind_survives_parsing() {
+        let json = serde_json::json!({ "id": "1", "type": "hologram" });
+        let media: MediaAttachment = serde_json::from_value(json).expect("media");
+        assert_eq!(media.kind, MediaKind::Unknown);
+    }
+
+    #[test]
+    fn a_status_without_any_of_the_new_fields_still_parses() {
+        let json = serde_json::json!({
+            "id": "1",
+            "created_at": "2024-01-01T00:00:00Z",
+            "visibility": "public",
+            "account": {
+                "id": "9", "acct": "a@b", "display_name": "A",
+                "note": "", "avatar": "", "header": "",
+                "bot": false, "locked": false,
+                "followers_count": 0, "following_count": 0, "statuses_count": 0
+            }
+        });
+        let status: Status = serde_json::from_value(json).expect("status");
+        assert_eq!(status.media_attachments, Vec::<MediaAttachment>::new());
+        assert!(status.poll.is_none());
+        assert_eq!(status.spoiler_text, "");
+    }
+
+    #[test]
+    fn poll_votes_round_trip_through_the_own_votes_list() {
+        let poll = Poll {
+            id: "1".to_owned(),
+            expires_at: None,
+            expired: false,
+            multiple: true,
+            votes_count: 3,
+            voters_count: Some(2),
+            voted: true,
+            own_votes: vec![0, 2],
+            options: vec![
+                PollOption {
+                    title: "a".to_owned(),
+                    votes_count: Some(1),
+                },
+                PollOption {
+                    title: "b".to_owned(),
+                    votes_count: None,
+                },
+            ],
+            emojis: Vec::new(),
+        };
+        let json = serde_json::to_string(&poll).expect("json");
+        let back: Poll = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back, poll);
     }
 }
