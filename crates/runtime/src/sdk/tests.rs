@@ -2717,3 +2717,56 @@ fn sign_out_mid_sync_toggle_discards_the_consent() {
 
     assert_eq!(sdk.state().sync.get(), None);
 }
+
+#[test]
+fn status_upsert_indexes_nested_quote_and_reblog_and_their_authors() {
+    let sdk = Sdk::new(
+        UnavailableBackend,
+        GatedDiscovery::default(),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    let mut quoted_author = account("quote-author");
+    quoted_author.acct = "QuoteAuthor@remote.example".to_owned();
+    quoted_author.display_name = "Quoted Author".to_owned();
+    let mut quoted = status("q-1");
+    quoted.account = quoted_author;
+    quoted.url = Some("https://remote.example/notes/abc999".to_owned());
+
+    let mut reblog_author = account("boost-author");
+    reblog_author.acct = "booster".to_owned();
+    let mut inner = status("inner-1");
+    inner.account = reblog_author;
+
+    let mut outer = status("outer-1");
+    outer.quote = Some(Box::new(quoted));
+    outer.reblog = Some(Box::new(inner));
+
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![outer],
+    });
+
+    assert_eq!(sdk.read_status("q-1").map(|s| s.id), Some("q-1".to_owned()));
+    assert_eq!(
+        sdk.read_status("abc999").map(|s| s.id),
+        Some("q-1".to_owned())
+    );
+    assert_eq!(
+        sdk.read_status("inner-1").map(|s| s.id),
+        Some("inner-1".to_owned())
+    );
+    assert_eq!(
+        sdk.read_account_by_handle("remote.example", "quoteauthor", None)
+            .map(|a| a.id),
+        Some("quote-author".to_owned())
+    );
+    assert_eq!(
+        sdk.read_account_by_handle("local.example", "booster", Some("local.example"))
+            .map(|a| a.id),
+        Some("boost-author".to_owned())
+    );
+    assert!(
+        sdk.read_account_by_handle("other.example", "booster", Some("local.example"))
+            .is_none()
+    );
+}

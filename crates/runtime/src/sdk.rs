@@ -383,11 +383,7 @@ where
                 });
             }
             Command::StatusesUpserted { statuses } => {
-                self.state.statuses.update(|held| {
-                    for status in statuses {
-                        held.insert(status.id.clone(), status);
-                    }
-                });
+                self.upsert_status_trees(statuses);
             }
             Command::AccountsUpserted { accounts } => {
                 self.state.accounts.update(|held| {
@@ -399,12 +395,67 @@ where
             Command::StatusRemoved(id) => self.remove_status(&id),
         }
     }
+
+    fn upsert_status_trees(&self, statuses: Vec<Status>) {
+        let mut accounts = Vec::new();
+        for status in &statuses {
+            push_status_accounts_bounded(status, &mut accounts, 0);
+        }
+        if !accounts.is_empty() {
+            self.state.accounts.update(|held| {
+                for account in accounts {
+                    held.entry(account.id.clone()).or_insert(account);
+                }
+            });
+        }
+        self.state.statuses.update(|held| {
+            for status in statuses {
+                insert_status_tree(held, status, 0);
+            }
+        });
+    }
+}
+
+const MAX_EMBEDDED_DEPTH: u8 = 3;
+
+fn insert_status_tree(held: &mut std::collections::HashMap<String, Status>, status: Status, depth: u8) {
+    if depth < MAX_EMBEDDED_DEPTH {
+        if let Some(reblog) = status.reblog.as_deref() {
+            insert_status_tree(held, reblog.clone(), depth + 1);
+        }
+        if let Some(quote) = status.quote.as_deref() {
+            insert_quote_tree(held, quote.clone(), depth + 1);
+        }
+    }
+    held.insert(status.id.clone(), status);
+}
+
+fn insert_quote_tree(held: &mut std::collections::HashMap<String, Status>, status: Status, depth: u8) {
+    if depth < MAX_EMBEDDED_DEPTH {
+        if let Some(reblog) = status.reblog.as_deref() {
+            insert_quote_tree(held, reblog.clone(), depth + 1);
+        }
+        if let Some(quote) = status.quote.as_deref() {
+            insert_quote_tree(held, quote.clone(), depth + 1);
+        }
+    }
+    held.entry(status.id.clone()).or_insert(status);
 }
 
 fn push_status_accounts(status: &Status, accounts: &mut Vec<Account>) {
+    push_status_accounts_bounded(status, accounts, 0);
+}
+
+fn push_status_accounts_bounded(status: &Status, accounts: &mut Vec<Account>, depth: u8) {
     accounts.push(status.account.clone());
+    if depth >= MAX_EMBEDDED_DEPTH {
+        return;
+    }
     if let Some(reblog) = &status.reblog {
-        push_status_accounts(reblog, accounts);
+        push_status_accounts_bounded(reblog, accounts, depth + 1);
+    }
+    if let Some(quote) = &status.quote {
+        push_status_accounts_bounded(quote, accounts, depth + 1);
     }
 }
 
@@ -724,16 +775,67 @@ where
             .with(|timelines| timelines.get(&key).and_then(|page| page.fetched_at))
     }
 
-    /// One status the client holds, if any.
+    /// One status the client holds, if any (also matches remote permalink tails).
     #[must_use]
     pub fn read_status(&self, id: &str) -> Option<Status> {
-        self.state.statuses.with(|held| held.get(id).cloned())
+        let trimmed = id.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.state.statuses.with(|held| {
+            held.get(trimmed).cloned().or_else(|| {
+                let suffix = format!("/{trimmed}");
+                held.values()
+                    .find(|status| {
+                        status
+                            .url
+                            .as_deref()
+                            .is_some_and(|url| url.trim_end_matches('/').ends_with(&suffix))
+                    })
+                    .cloned()
+            })
+        })
     }
 
     /// One account the client holds, if any.
     #[must_use]
     pub fn read_account(&self, id: &str) -> Option<Account> {
         self.state.accounts.with(|held| held.get(id).cloned())
+    }
+
+    /// One account matched by handle (`name` at `host`), with bare local names matching
+    /// only when `local_host` equals `host` case-insensitively.
+    #[must_use]
+    pub fn read_account_by_handle(
+        &self,
+        host: &str,
+        name: &str,
+        local_host: Option<&str>,
+    ) -> Option<Account> {
+        let wanted_host = host.trim().to_ascii_lowercase();
+        let wanted_name = name.trim().trim_start_matches('@').to_ascii_lowercase();
+        if wanted_host.is_empty() || wanted_name.is_empty() {
+            return None;
+        }
+        let wanted_full = format!("{wanted_name}@{wanted_host}");
+        let local_matches = local_host.is_some_and(|mine| {
+            mine.trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(&wanted_host)
+        });
+        self.state.accounts.with(|held| {
+            held.values()
+                .find(|acct| {
+                    let norm = acct.acct.trim().trim_start_matches('@').to_ascii_lowercase();
+                    norm == wanted_full || (local_matches && !norm.contains('@') && norm == wanted_name)
+                })
+                .cloned()
+        })
     }
 
     /// Loads a timeline only if what the client holds is missing or stale.
