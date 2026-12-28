@@ -643,6 +643,12 @@ pub struct AuthSession {
     pub ip: Option<String>,
     /// Whether this request was made by the session it describes.
     pub current: bool,
+    /// Whether this session was flagged as an unrecognized or rapid-change sign-in.
+    #[serde(default)]
+    pub suspicious: bool,
+    /// Short machine reason (`new_network_and_device`, `rapid_network_change`, etc.), when flagged.
+    #[serde(default)]
+    pub suspicious_reason: Option<String>,
 }
 
 /// A status being composed.
