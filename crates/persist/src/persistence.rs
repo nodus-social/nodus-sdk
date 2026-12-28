@@ -61,6 +61,13 @@ pub enum CacheKey {
         /// Account id that owns the drafts.
         account_id: String,
     },
+    /// Persistent offline send queue, for one account on one host.
+    SendQueue {
+        /// Instance host.
+        host: String,
+        /// Account id that owns the queue.
+        account_id: String,
+    },
     /// The discovery API's `meta` document, so boot can render before it resolves.
     DiscoveryMeta,
 }
@@ -86,6 +93,7 @@ impl CacheKey {
             Self::Accounts { host } => format!("accounts:{host}"),
             Self::Emoji { host } => format!("emoji:{host}"),
             Self::Drafts { host, account_id } => format!("drafts:{host}:{account_id}"),
+            Self::SendQueue { host, account_id } => format!("send_queue:{host}:{account_id}"),
             Self::DiscoveryMeta => "discovery:meta".to_owned(),
         }
     }

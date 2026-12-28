@@ -12,17 +12,24 @@
 //! `discovery`. A trait owned by the transport crate would close that triangle
 //! into a cycle.
 
+pub mod cache;
 pub mod command;
+pub mod diff;
 pub mod discovery;
 pub mod dwell;
 pub mod handle;
 pub mod page;
+pub mod send_queue;
 pub mod state;
 
+pub use cache::{CacheLimits, CacheStats, LruIndex};
 pub use command::Command;
+pub use diff::{VectorDiff, diff_slices};
 pub use discovery::Discovery;
 pub use dwell::{DwellTracker, MAX_DWELL_MS, MAX_EVENTS_PER_BATCH};
 pub use handle::{Handle, Subscription};
+pub use page::PaginationState;
+pub use send_queue::{LocalEchoStatus, QueuedAction, QueuedItem, SendQueueState};
 pub use state::{
     AppState, Degraded, FeedState, PostFeedState, Session, StreamState, SyncConsent, Timeline,
     TimelineKey, TimelinePage, TimelineRequest,

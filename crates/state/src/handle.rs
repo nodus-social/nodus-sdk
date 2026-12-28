@@ -6,8 +6,12 @@
 //! on one thread, and native tests drive the same code on one thread.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::Hash;
 use std::rc::Rc;
+
+use crate::diff::{VectorDiff, diff_slices};
 
 /// Identifier of a subscription, used for unlinking.
 type SubscriptionId = u64;
@@ -116,6 +120,50 @@ impl<T: Clone> Handle<T> {
     }
 }
 
+impl<K, V, S> Handle<HashMap<K, V, S>>
+where
+    K: Eq + Hash + Clone + 'static,
+    V: Clone + PartialEq + 'static,
+    S: std::hash::BuildHasher + Clone + 'static,
+{
+    /// Subscribes to changes of one key inside a map handle.
+    ///
+    /// Unrelated key mutations do not invoke `callback`, avoiding whole-app invalidations.
+    pub fn subscribe_key<F>(&self, key: K, callback: F) -> Subscription
+    where
+        F: Fn() + 'static,
+    {
+        let last = RefCell::new(self.with(|map| map.get(&key).cloned()));
+        let handle = self.clone();
+        self.subscribe(move || {
+            let next = handle.with(|map| map.get(&key).cloned());
+            if *last.borrow() != next {
+                *last.borrow_mut() = next;
+                callback();
+            }
+        })
+    }
+
+    /// Subscribes to minimal [`VectorDiff`] updates extracted from one key inside a map handle.
+    pub fn subscribe_key_diffs<T, E, F>(&self, key: K, extract: E, callback: F) -> Subscription
+    where
+        T: Clone + PartialEq + 'static,
+        E: Fn(&V) -> Vec<T> + 'static,
+        F: Fn(Vec<VectorDiff<T>>) + 'static,
+    {
+        let last = RefCell::new(self.with(|map| map.get(&key).map(&extract).unwrap_or_default()));
+        let handle = self.clone();
+        self.subscribe(move || {
+            let next = handle.with(|map| map.get(&key).map(&extract).unwrap_or_default());
+            let diffs = diff_slices(&last.borrow(), &next);
+            if !diffs.is_empty() {
+                *last.borrow_mut() = next;
+                callback(diffs);
+            }
+        })
+    }
+}
+
 impl<T: fmt::Debug> fmt::Debug for Handle<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Handle")
@@ -207,5 +255,42 @@ mod tests {
         handle.set(2);
 
         assert_eq!(observed.get(), 1);
+    }
+
+    #[test]
+    fn subscribe_key_ignores_unrelated_keys() {
+        let map = Handle::new(HashMap::<String, Vec<i32>>::new());
+        let calls = Rc::new(Cell::new(0_u32));
+        let counted = Rc::clone(&calls);
+        let _sub = map.subscribe_key("target".to_owned(), move || {
+            counted.set(counted.get() + 1);
+        });
+
+        let diffs_seen = Rc::new(RefCell::new(Vec::<Vec<VectorDiff<i32>>>::new()));
+        let sink = Rc::clone(&diffs_seen);
+        let _dsub = map.subscribe_key_diffs("target".to_owned(), Clone::clone, move |diffs| {
+            sink.borrow_mut().push(diffs);
+        });
+
+        map.update(|m| {
+            m.insert("other".to_owned(), vec![1, 2]);
+        });
+        assert_eq!(calls.get(), 0);
+        assert!(diffs_seen.borrow().is_empty());
+
+        map.update(|m| {
+            m.insert("target".to_owned(), vec![10]);
+        });
+        map.update(|m| {
+            m.insert("target".to_owned(), vec![10, 20]);
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            *diffs_seen.borrow(),
+            vec![
+                vec![VectorDiff::Append(vec![10])],
+                vec![VectorDiff::Append(vec![20])],
+            ]
+        );
     }
 }

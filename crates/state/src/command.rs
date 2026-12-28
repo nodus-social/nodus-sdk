@@ -8,7 +8,8 @@
 use nodus_client_core::model::{Account, Conversation, Notification, Status};
 use nodus_protocol::Capabilities;
 
-use crate::page::{PageItems, PageKind};
+use crate::page::{PageItems, PageKind, PaginationState};
+use crate::send_queue::SendQueueState;
 use crate::state::{Session, StreamState, SyncConsent, Timeline, TimelinePage};
 
 /// A change the client wants applied.
@@ -120,4 +121,15 @@ pub enum Command {
     /// The id leaves every page as well as the entity store: a page that kept it would
     /// render a hole, and a hole is worse than a shorter page.
     StatusRemoved(String),
+
+    /// A page's [`PaginationState`] changed.
+    PaginationChanged {
+        /// Page key whose pagination state updated.
+        kind: PageKind,
+        /// New pagination state.
+        state: PaginationState,
+    },
+
+    /// The persistent offline send queue changed.
+    SendQueueUpdated(SendQueueState),
 }

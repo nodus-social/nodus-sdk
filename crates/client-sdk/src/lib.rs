@@ -28,12 +28,14 @@ pub use nodus_client_core::model::{
 pub use nodus_persist::{CacheKey, MemoryPersistence, Persistence, PersistenceError};
 pub use nodus_runtime::{
     Answer, Budget, Clock, Drive, Driver, FixedClock, Headless, Plan, Reads, Scheduler, Sdk,
-    SdkError, ShellSdk, StreamPhase, SystemClock, Unavailable, UnavailableBackend, Want, shell_sdk,
+    SdkError, SendQueueReport, ShellSdk, StreamPhase, SystemClock, Unavailable, UnavailableBackend,
+    Want, shell_sdk,
 };
 pub use nodus_state::{
-    AppState, Command, Degraded, Discovery, DwellTracker, FeedState, Handle, MAX_DWELL_MS,
-    MAX_EVENTS_PER_BATCH, PostFeedState, Session, StreamState, Subscription, Timeline, TimelineKey,
-    TimelinePage, TimelineRequest,
+    AppState, CacheLimits, CacheStats, Command, Degraded, Discovery, DwellTracker, FeedState,
+    Handle, LocalEchoStatus, LruIndex, MAX_DWELL_MS, MAX_EVENTS_PER_BATCH, PaginationState,
+    PostFeedState, QueuedAction, QueuedItem, SendQueueState, Session, StreamState, Subscription,
+    SyncConsent, Timeline, TimelineKey, TimelinePage, TimelineRequest, VectorDiff, diff_slices,
 };
 
 pub use nodus_protocol::{
@@ -44,6 +46,12 @@ pub use nodus_protocol::{
 /// Detect which client API an instance speaks before opening a transport.
 pub mod protocol;
 pub use protocol::{Endpoints, Probe, Protocol};
+
+/// Single polymorphic transport wrapping Nodus, Mastodon, and Misskey.
+#[cfg(all(feature = "mastodon", feature = "misskey"))]
+pub mod any;
+#[cfg(all(feature = "mastodon", feature = "misskey"))]
+pub use any::AnyInstance;
 
 /// The Nodus-native performance surface.
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]

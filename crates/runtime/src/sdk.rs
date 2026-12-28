@@ -1,6 +1,7 @@
 //! The SDK itself: one generic state machine over four ports.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 use web_time::Instant;
 
@@ -17,10 +18,10 @@ use nodus_client_core::{InstanceApi, StreamKind};
 use nodus_persist::{CacheKey, Persistence};
 use nodus_protocol::Capabilities;
 use nodus_shared::{AccountFeed, EventBatch, PostFeed};
-use nodus_state::page::{PageEntry, PageItems, PageKind};
+use nodus_state::page::{PageEntry, PageItems, PageKind, PaginationState};
 use nodus_state::{
-    AppState, Command, Discovery, FeedState, PostFeedState, Session, StreamState, SyncConsent,
-    Timeline, TimelinePage, TimelineRequest,
+    AppState, CacheLimits, CacheStats, Command, Discovery, FeedState, LruIndex, PostFeedState,
+    Session, StreamState, SyncConsent, Timeline, TimelinePage, TimelineRequest,
 };
 
 use nodus_client_core::model::Conversation;
@@ -77,14 +78,20 @@ impl Drive {
 /// only see [`Sdk::state`].
 #[derive(Debug)]
 pub struct Sdk<I, D, P, C> {
-    instance: I,
+    pub(crate) instance: I,
     discovery: D,
-    persistence: P,
-    clock: C,
-    state: AppState,
+    pub(crate) persistence: P,
+    pub(crate) clock: C,
+    pub(crate) state: AppState,
     /// Bumped whenever the signed-in account changes, so async work started
     /// under one session cannot land after sign-out or an account switch.
-    session_epoch: Cell<u64>,
+    pub(crate) session_epoch: Cell<u64>,
+    cache_limits: CacheLimits,
+    page_lru: RefCell<LruIndex<PageKind>>,
+    status_lru: RefCell<LruIndex<String>>,
+    account_lru: RefCell<LruIndex<String>>,
+    in_flight_pages: RefCell<HashSet<(PageKind, Option<String>)>>,
+    pub(crate) send_seq: Cell<u64>,
 }
 
 impl<I, D, P, C> Sdk<I, D, P, C> {
@@ -97,7 +104,39 @@ impl<I, D, P, C> Sdk<I, D, P, C> {
             clock,
             state: AppState::default(),
             session_epoch: Cell::new(0),
+            cache_limits: CacheLimits::default(),
+            page_lru: RefCell::new(LruIndex::default()),
+            status_lru: RefCell::new(LruIndex::default()),
+            account_lru: RefCell::new(LruIndex::default()),
+            in_flight_pages: RefCell::new(HashSet::new()),
+            send_seq: Cell::new(0),
         }
+    }
+
+    /// Overrides the bounded in-memory LRU cache limits.
+    #[must_use]
+    pub fn with_cache_limits(mut self, limits: CacheLimits) -> Self {
+        self.cache_limits = limits;
+        self
+    }
+
+    /// Current occupancy of the in-memory SDK caches.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            pages: self.state.pages.with(std::collections::HashMap::len),
+            timelines: self.state.timelines.with(std::collections::HashMap::len),
+            statuses: self.state.statuses.with(std::collections::HashMap::len),
+            accounts: self.state.accounts.with(std::collections::HashMap::len),
+        }
+    }
+
+    /// Current [`PaginationState`] for one page key.
+    #[must_use]
+    pub fn pagination_state(&self, kind: &PageKind) -> PaginationState {
+        self.state
+            .paginators
+            .with(|map| map.get(kind).cloned().unwrap_or_default())
     }
 
     /// The observable state; views subscribe to individual handles.
@@ -126,6 +165,7 @@ where
         append: bool,
         fetched_at: i64,
     ) {
+        self.page_lru.borrow_mut().touch(kind.clone());
         self.state.pages.update(|pages| {
             let entry = pages.entry(kind).or_default();
             let older = PageEntry {
@@ -139,6 +179,134 @@ where
                 *entry = older;
             }
         });
+        self.evict_caches();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evict_caches(&self) {
+        let limits = self.cache_limits;
+        let evicted_pages = self.state.pages.with(|pages| {
+            if pages.len() <= limits.max_pages {
+                return Vec::new();
+            }
+            let lru = self.page_lru.borrow();
+            lru.evict_candidates(pages.keys().cloned(), limits.max_pages, |kind| {
+                matches!(kind, PageKind::Notifications | PageKind::Conversations)
+            })
+        });
+        if !evicted_pages.is_empty() {
+            {
+                let mut lru = self.page_lru.borrow_mut();
+                for key in &evicted_pages {
+                    lru.remove(key);
+                }
+            }
+            self.state.pages.update(|pages| {
+                for key in &evicted_pages {
+                    pages.remove(key);
+                }
+            });
+            self.state.paginators.update(|p| {
+                for key in &evicted_pages {
+                    p.remove(key);
+                }
+            });
+        }
+
+        let pinned_statuses: HashSet<String> = {
+            let mut set = HashSet::new();
+            self.state.timelines.with(|timelines| {
+                for page in timelines.values() {
+                    set.extend(page.status_ids.iter().cloned());
+                }
+            });
+            self.state.pages.with(|pages| {
+                for entry in pages.values() {
+                    match &entry.items {
+                        PageItems::Statuses(list) => {
+                            set.extend(list.iter().map(|s| s.id.clone()));
+                        }
+                        PageItems::Notifications(list) => {
+                            set.extend(
+                                list.iter()
+                                    .filter_map(|n| n.status.as_ref().map(|s| s.id.clone())),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            set
+        };
+        let evicted_statuses = self.state.statuses.with(|statuses| {
+            if statuses.len() <= limits.max_statuses {
+                return Vec::new();
+            }
+            let lru = self.status_lru.borrow();
+            lru.evict_candidates(statuses.keys().cloned(), limits.max_statuses, |id| {
+                pinned_statuses.contains(id)
+            })
+        });
+        if !evicted_statuses.is_empty() {
+            {
+                let mut lru = self.status_lru.borrow_mut();
+                for id in &evicted_statuses {
+                    lru.remove(id);
+                }
+            }
+            self.state.statuses.update(|statuses| {
+                for id in &evicted_statuses {
+                    statuses.remove(id);
+                }
+            });
+        }
+
+        let pinned_accounts: HashSet<String> = {
+            let mut set = HashSet::new();
+            self.state.session.with(|session| {
+                if let Some(session) = session {
+                    set.insert(session.account_id.clone());
+                }
+            });
+            self.state.statuses.with(|statuses| {
+                for status in statuses.values() {
+                    set.insert(status.account.id.clone());
+                    if let Some(reblog) = &status.reblog {
+                        set.insert(reblog.account.id.clone());
+                    }
+                }
+            });
+            self.state.pages.with(|pages| {
+                for entry in pages.values() {
+                    if let PageItems::Accounts(list) = &entry.items {
+                        set.extend(list.iter().map(|a| a.id.clone()));
+                    }
+                }
+            });
+            set
+        };
+        let evicted_accounts = self.state.accounts.with(|accounts| {
+            if accounts.len() <= limits.max_accounts {
+                return Vec::new();
+            }
+            let lru = self.account_lru.borrow();
+            lru.evict_candidates(accounts.keys().cloned(), limits.max_accounts, |id| {
+                pinned_accounts.contains(id)
+            })
+        });
+        if !evicted_accounts.is_empty() {
+            {
+                let mut lru = self.account_lru.borrow_mut();
+                for id in &evicted_accounts {
+                    lru.remove(id);
+                }
+            }
+            self.state.accounts.update(|accounts| {
+                for id in &evicted_accounts {
+                    accounts.remove(id);
+                }
+            });
+        }
     }
 
     /// Applies a pure state change and notifies subscribers.
@@ -195,7 +363,7 @@ where
     }
 
     /// Upserts statuses along with every embedded author account (including boosted authors).
-    fn upsert_entities(&self, statuses: Vec<Status>, mut accounts: Vec<Account>) {
+    pub(crate) fn upsert_entities(&self, statuses: Vec<Status>, mut accounts: Vec<Account>) {
         for status in &statuses {
             push_status_accounts(status, &mut accounts);
         }
@@ -289,12 +457,21 @@ where
         self.state.posts.set(PostFeedState::default());
         // Replace the maps rather than clearing them in place, so subscribers
         // see exactly one notification.
+        self.page_lru.borrow_mut().clear();
+        self.status_lru.borrow_mut().clear();
+        self.account_lru.borrow_mut().clear();
+        self.in_flight_pages.borrow_mut().clear();
         self.state.timelines.set(std::collections::HashMap::new());
         self.state.statuses.set(std::collections::HashMap::new());
         self.state.pages.set(std::collections::HashMap::new());
+        self.state.paginators.set(std::collections::HashMap::new());
         self.state.accounts.set(std::collections::HashMap::new());
+        self.state
+            .send_queue
+            .set(nodus_state::SendQueueState::default());
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn dispatch(&self, command: Command) {
         match command {
             Command::FeedLoaded(feed) => self.state.feed.update(|state| state.replace(feed)),
@@ -388,13 +565,28 @@ where
                 self.upsert_status_trees(statuses);
             }
             Command::AccountsUpserted { accounts } => {
+                {
+                    let mut lru = self.account_lru.borrow_mut();
+                    for account in &accounts {
+                        lru.touch(account.id.clone());
+                    }
+                }
                 self.state.accounts.update(|held| {
                     for account in accounts {
                         held.insert(account.id.clone(), account);
                     }
                 });
+                self.evict_caches();
             }
             Command::StatusRemoved(id) => self.remove_status(&id),
+            Command::PaginationChanged { kind, state } => {
+                self.state.paginators.update(|map| {
+                    map.insert(kind, state);
+                });
+            }
+            Command::SendQueueUpdated(queue) => {
+                self.state.send_queue.set(queue);
+            }
         }
     }
 
@@ -404,17 +596,30 @@ where
             push_status_accounts_bounded(status, &mut accounts, 0);
         }
         if !accounts.is_empty() {
+            {
+                let mut lru = self.account_lru.borrow_mut();
+                for account in &accounts {
+                    lru.touch(account.id.clone());
+                }
+            }
             self.state.accounts.update(|held| {
                 for account in accounts {
                     held.entry(account.id.clone()).or_insert(account);
                 }
             });
         }
+        {
+            let mut lru = self.status_lru.borrow_mut();
+            for status in &statuses {
+                lru.touch(status.id.clone());
+            }
+        }
         self.state.statuses.update(|held| {
             for status in statuses {
                 insert_status_tree(held, status, 0);
             }
         });
+        self.evict_caches();
     }
 }
 
@@ -773,7 +978,39 @@ where
     /// A stored page, as the last fetch left it.
     #[must_use]
     pub fn page(&self, kind: &PageKind) -> Option<PageEntry> {
-        self.state.pages.with(|pages| pages.get(kind).cloned())
+        let found = self.state.pages.with(|pages| pages.get(kind).cloned());
+        if found.is_some() {
+            self.page_lru.borrow_mut().touch(kind.clone());
+        }
+        found
+    }
+
+    /// Adopts a guest/public page into the shared LRU-bounded store and updates its
+    /// [`PaginationState`] so signed-in and anonymous views share one state machine.
+    pub fn adopt_public_page(
+        &self,
+        kind: PageKind,
+        items: PageItems,
+        cursor: Option<String>,
+        append: bool,
+    ) {
+        let next_state = if cursor.is_some() {
+            PaginationState::Idle
+        } else {
+            PaginationState::HitEnd
+        };
+        self.absorb(&items);
+        self.dispatch(Command::PageLoaded {
+            kind: kind.clone(),
+            items,
+            cursor,
+            append,
+            fetched_at: self.clock.now_unix_millis(),
+        });
+        self.dispatch(Command::PaginationChanged {
+            kind,
+            state: next_state,
+        });
     }
 
     /// When the newest page of a timeline was fetched.
@@ -792,7 +1029,7 @@ where
         if trimmed.is_empty() {
             return None;
         }
-        self.state.statuses.with(|held| {
+        let found = self.state.statuses.with(|held| {
             held.get(trimmed).cloned().or_else(|| {
                 let suffix = format!("/{trimmed}");
                 held.values()
@@ -804,13 +1041,21 @@ where
                     })
                     .cloned()
             })
-        })
+        });
+        if let Some(ref status) = found {
+            self.status_lru.borrow_mut().touch(status.id.clone());
+        }
+        found
     }
 
     /// One account the client holds, if any.
     #[must_use]
     pub fn read_account(&self, id: &str) -> Option<Account> {
-        self.state.accounts.with(|held| held.get(id).cloned())
+        let found = self.state.accounts.with(|held| held.get(id).cloned());
+        if found.is_some() {
+            self.account_lru.borrow_mut().touch(id.to_owned());
+        }
+        found
     }
 
     /// One account matched by handle (`name` at `host`), with bare local names matching
@@ -1209,6 +1454,27 @@ where
     /// ranges together with a hole in the middle. The held cursor is re-checked after the
     /// request resolves, so a page fetched against a cursor that a newer refresh replaced
     /// is discarded instead of clobbering the refreshed page.
+    /// Loads the next page for `kind`, respecting [`PaginationState`] (`HitEnd` / in-flight).
+    pub async fn paginate_next(
+        &self,
+        kind: PageKind,
+        limit: u16,
+    ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
+        let state = self.pagination_state(&kind);
+        if state.is_loading() || matches!(state, PaginationState::HitEnd) {
+            return Ok(false);
+        }
+        let cursor = self.page(&kind).and_then(|entry| entry.cursor);
+        if cursor.is_none() && self.page(&kind).is_some() {
+            self.dispatch(Command::PaginationChanged {
+                kind,
+                state: PaginationState::HitEnd,
+            });
+            return Ok(false);
+        }
+        self.ensure_page(kind, cursor.as_deref(), limit, 0).await
+    }
+
     pub async fn ensure_page(
         &self,
         kind: PageKind,
@@ -1216,6 +1482,15 @@ where
         limit: u16,
         ttl_ms: i64,
     ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
+        struct FlightGuard<'a> {
+            set: &'a RefCell<HashSet<(PageKind, Option<String>)>>,
+            key: (PageKind, Option<String>),
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                self.set.borrow_mut().remove(&self.key);
+            }
+        }
         let now = self.clock.now_unix_millis();
         let held = self.page(&kind);
         if cursor.is_none()
@@ -1226,12 +1501,41 @@ where
             return Ok(false);
         }
 
+        let flight_key = (kind.clone(), cursor.map(ToOwned::to_owned));
+        if !self.in_flight_pages.borrow_mut().insert(flight_key.clone()) {
+            return Ok(false);
+        }
+        let _guard = FlightGuard {
+            set: &self.in_flight_pages,
+            key: flight_key,
+        };
+
+        self.dispatch(Command::PaginationChanged {
+            kind: kind.clone(),
+            state: if cursor.is_some() {
+                PaginationState::LoadingMore
+            } else {
+                PaginationState::LoadingFirstPage
+            },
+        });
+
         let params = match cursor {
             Some(cursor) => PageParams::after(cursor, limit),
             None => PageParams::first(limit),
         };
         let epoch = self.session_epoch.get();
-        let (items, next) = self.fetch_page_items(&kind, params).await?;
+        let (items, next) = match self.fetch_page_items(&kind, params).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                if self.session_epoch.get() == epoch {
+                    self.dispatch(Command::PaginationChanged {
+                        kind,
+                        state: PaginationState::Error(error.to_string()),
+                    });
+                }
+                return Err(error);
+            }
+        };
         if self.session_epoch.get() != epoch {
             return Ok(false);
         }
@@ -1242,13 +1546,22 @@ where
         if cursor.is_some() && !continued {
             return Ok(false);
         }
+        let next_state = if next.is_some() {
+            PaginationState::Idle
+        } else {
+            PaginationState::HitEnd
+        };
         self.absorb(&items);
         self.dispatch(Command::PageLoaded {
-            kind,
+            kind: kind.clone(),
             items,
             cursor: next,
             append: continued,
             fetched_at: now,
+        });
+        self.dispatch(Command::PaginationChanged {
+            kind,
+            state: next_state,
         });
         Ok(true)
     }
@@ -1312,6 +1625,7 @@ where
         Ok(answer)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn fetch_page_items(
         &self,
         kind: &PageKind,
@@ -1413,6 +1727,9 @@ where
             }
             PageKind::Directory(local) => self.directory_page(*local, params).await?,
             PageKind::Filters | PageKind::FeaturedTags => self.settings_items(kind).await?,
+            PageKind::PublicAccountStatuses { .. } | PageKind::PublicFollowList { .. } => {
+                (PageItems::Empty, None)
+            }
         };
         Ok(answer)
     }

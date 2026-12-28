@@ -327,8 +327,55 @@ pub struct AppState {
     pub statuses: Handle<HashMap<String, Status>>,
     /// Non-timeline pages: notifications, messages, saved posts, people, search.
     pub pages: Handle<HashMap<PageKind, PageEntry>>,
+    /// Pagination state per page key (`Idle`, `LoadingFirstPage`, `LoadingMore`, `HitEnd`, `Error`).
+    pub paginators: Handle<HashMap<PageKind, crate::page::PaginationState>>,
     /// Accounts by id, for the same reason.
     pub accounts: Handle<HashMap<String, Account>>,
+    /// Persistent offline send queue and optimistic local echoes.
+    pub send_queue: Handle<crate::send_queue::SendQueueState>,
+}
+
+impl AppState {
+    /// Subscribes to updates of a single timeline key.
+    pub fn subscribe_timeline<F>(&self, key: TimelineKey, callback: F) -> crate::Subscription
+    where
+        F: Fn() + 'static,
+    {
+        self.timelines.subscribe_key(key, callback)
+    }
+
+    /// Subscribes to minimal [`crate::VectorDiff`] patches for a single timeline's status ids.
+    pub fn subscribe_timeline_diffs<F>(&self, key: TimelineKey, callback: F) -> crate::Subscription
+    where
+        F: Fn(Vec<crate::VectorDiff<String>>) + 'static,
+    {
+        self.timelines
+            .subscribe_key_diffs(key, |page| page.status_ids.clone(), callback)
+    }
+
+    /// Subscribes to updates of a single non-timeline page key.
+    pub fn subscribe_page<F>(&self, kind: PageKind, callback: F) -> crate::Subscription
+    where
+        F: Fn() + 'static,
+    {
+        self.pages.subscribe_key(kind, callback)
+    }
+
+    /// Subscribes to updates of a single status entity.
+    pub fn subscribe_status<F>(&self, id: String, callback: F) -> crate::Subscription
+    where
+        F: Fn() + 'static,
+    {
+        self.statuses.subscribe_key(id, callback)
+    }
+
+    /// Subscribes to updates of a single account entity.
+    pub fn subscribe_account<F>(&self, id: String, callback: F) -> crate::Subscription
+    where
+        F: Fn() + 'static,
+    {
+        self.accounts.subscribe_key(id, callback)
+    }
 }
 
 impl Default for AppState {
@@ -341,9 +388,11 @@ impl Default for AppState {
             feed: Handle::new(FeedState::default()),
             posts: Handle::new(PostFeedState::default()),
             pages: Handle::new(HashMap::new()),
+            paginators: Handle::new(HashMap::new()),
             timelines: Handle::new(HashMap::new()),
             statuses: Handle::new(HashMap::new()),
             accounts: Handle::new(HashMap::new()),
+            send_queue: Handle::new(crate::send_queue::SendQueueState::default()),
         }
     }
 }

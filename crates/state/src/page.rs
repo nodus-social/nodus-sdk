@@ -12,6 +12,30 @@ use nodus_client_core::model::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Pagination state for one page key (inspired by `matrix-rust-sdk`'s `Paginator`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PaginationState {
+    /// Ready to load more if a cursor is present.
+    #[default]
+    Idle,
+    /// Loading the first page.
+    LoadingFirstPage,
+    /// Loading a continuation page.
+    LoadingMore,
+    /// Exhausted: no further pages remain.
+    HitEnd,
+    /// Most recent request failed.
+    Error(String),
+}
+
+impl PaginationState {
+    /// True while a request for this page is currently in flight.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        matches!(self, Self::LoadingFirstPage | Self::LoadingMore)
+    }
+}
+
 /// Which page a stored entry belongs to.
 ///
 /// The account and the query are part of the key: "the followers of A" and "the followers
@@ -43,6 +67,26 @@ pub enum PageKind {
     /// The instance pages this list by offset rather than by id, so its cursor is a
     /// number written as text — see `Sdk::ensure_page`.
     Directory(bool),
+    /// Guest/public profile posts cached in the shared SDK store.
+    PublicAccountStatuses {
+        /// Remote/origin host name.
+        host: String,
+        /// Resolved account id on that host.
+        id: String,
+        /// Active post filter and sort order.
+        query: ProfilePostQuery,
+    },
+    /// Guest/public follower or following list cached in the shared SDK store.
+    PublicFollowList {
+        /// Remote/origin host name.
+        host: String,
+        /// Resolved account id on that host.
+        id: String,
+        /// `true` for followers, `false` for following.
+        followers: bool,
+        /// Active search, filter, and sort order.
+        query: FollowListQuery,
+    },
 }
 
 impl PageKind {

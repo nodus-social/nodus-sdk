@@ -2770,3 +2770,85 @@ fn status_upsert_indexes_nested_quote_and_reblog_and_their_authors() {
             .is_none()
     );
 }
+
+#[test]
+fn lru_eviction_bounds_unpinned_pages_and_statuses() {
+    use nodus_state::CacheLimits;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = Sdk::new(
+        RichInstance::default(),
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    )
+    .with_cache_limits(CacheLimits {
+        max_pages: 2,
+        max_statuses: 2,
+        max_accounts: 2,
+    });
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    sdk.adopt_items(PageKind::Mutes, PageItems::Accounts(Vec::new()), None);
+    sdk.adopt_items(PageKind::Blocks, PageItems::Accounts(Vec::new()), None);
+    // Touch Mutes so Blocks becomes oldest.
+    let _ = sdk.page(&PageKind::Mutes);
+    sdk.adopt_items(PageKind::Filters, PageItems::Filters(Vec::new()), None);
+
+    assert!(sdk.page(&PageKind::Mutes).is_some());
+    assert!(sdk.page(&PageKind::Filters).is_some());
+    assert!(sdk.page(&PageKind::Blocks).is_none());
+
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![status("s1"), status("s2")],
+    });
+    let _ = sdk.read_status("s1");
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![status("s3")],
+    });
+    assert!(sdk.read_status("s1").is_some());
+    assert!(sdk.read_status("s3").is_some());
+    assert!(sdk.read_status("s2").is_none());
+}
+
+#[test]
+fn paginator_transitions_and_deduplicates_in_flight_requests() {
+    use nodus_state::PaginationState;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let mut instance = RichInstance::default();
+    let slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(slot.clone());
+    let sdk = Sdk::new(
+        instance,
+        Consented(SyncConsent::default()),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut first = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 10, 0));
+    poll_pending(first.as_mut());
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::LoadingFirstPage
+    );
+    // Concurrent duplicate request is deduplicated inside the SDK.
+    assert!(!block_on(sdk.ensure_page(PageKind::Notifications, None, 10, 0)).expect("dedup"));
+
+    *slot.borrow_mut() = Some(Ok(Page::new(vec![note("n1")]).with_next(None)));
+    assert!(poll_ready(first.as_mut()).expect("page 1 resolves"));
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::HitEnd
+    );
+    assert!(sdk.page(&PageKind::Notifications).is_some());
+    if let Some(PageItems::Notifications(items)) =
+        sdk.page(&PageKind::Notifications).map(|e| e.items)
+    {
+        assert_eq!(items.len(), 1);
+    }
+}

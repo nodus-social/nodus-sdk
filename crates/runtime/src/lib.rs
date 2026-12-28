@@ -26,6 +26,7 @@ pub mod error;
 pub mod reads;
 pub mod scheduler;
 pub mod sdk;
+pub mod send_queue;
 pub mod shell;
 
 pub use clock::{Clock, FixedClock, SystemClock};
@@ -34,4 +35,5 @@ pub use error::SdkError;
 pub use reads::{Answer, Headless, Reads, Want};
 pub use scheduler::{Budget, Plan, Scheduler, StreamPhase};
 pub use sdk::{Drive, Sdk};
+pub use send_queue::SendQueueReport;
 pub use shell::{ShellSdk, Unavailable, UnavailableBackend, shell_sdk};

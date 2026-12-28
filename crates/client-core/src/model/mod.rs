@@ -657,7 +657,7 @@ pub struct AuthSession {
 }
 
 /// A status being composed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     /// Plain-text body; the transport converts to HTML or plain per instance.
     pub text: String,
@@ -701,7 +701,7 @@ pub struct Language {
 ///
 /// Separate from [`Poll`], which is what the server answers with: this one has no votes,
 /// no ids and no expiry date, only the options and how long they stay open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollDraft {
     /// Two to four options, in the order they should appear.
     pub options: Vec<String>,
