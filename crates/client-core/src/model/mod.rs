@@ -180,6 +180,24 @@ pub struct Actor {
     /// Last status timestamp, RFC 3339.
     #[serde(default)]
     pub last_status_at: Option<String>,
+    /// Account creation timestamp, RFC 3339, when the instance reports one.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// Preferred posting language code, when the account publishes one.
+    #[serde(default, alias = "lang")]
+    pub language: Option<String>,
+    /// Free-text location from the profile, when published.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Birthday text from the profile, when published.
+    #[serde(default)]
+    pub birthday: Option<String>,
+    /// Blurhash placeholder for the avatar, when the instance provides one.
+    #[serde(default)]
+    pub avatar_blurhash: Option<String>,
+    /// Blurhash placeholder for the banner, when the instance provides one.
+    #[serde(default)]
+    pub banner_blurhash: Option<String>,
     /// Whether the account opted into discovery features.
     #[serde(default)]
     pub discoverable: Option<bool>,
@@ -972,6 +990,63 @@ mod tests {
         // never carries a name the server does not accept.
         let encoded = serde_json::to_value(&status).expect("serialisable status");
         assert_eq!(encoded["visibility"], "private");
+    }
+
+    #[test]
+    fn an_account_decodes_profile_extras_and_the_language_alias() {
+        let json = r#"{
+            "id": "1",
+            "acct": "alice",
+            "created_at": "2024-03-05T12:34:56.000Z",
+            "language": "en",
+            "location": "Oslo",
+            "birthday": "1990-04-12",
+            "avatar_blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+            "banner_blurhash": "LKO2?U%2Tw=w]~RBVZRi};RPxuwH"
+        }"#;
+
+        let account: Account = serde_json::from_str(json).expect("valid account");
+
+        assert_eq!(
+            account.created_at.as_deref(),
+            Some("2024-03-05T12:34:56.000Z")
+        );
+        assert_eq!(account.language.as_deref(), Some("en"));
+        assert_eq!(account.location.as_deref(), Some("Oslo"));
+        assert_eq!(account.birthday.as_deref(), Some("1990-04-12"));
+        assert_eq!(
+            account.avatar_blurhash.as_deref(),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+        );
+        assert_eq!(
+            account.banner_blurhash.as_deref(),
+            Some("LKO2?U%2Tw=w]~RBVZRi};RPxuwH")
+        );
+
+        let encoded = serde_json::to_value(&account).expect("serialisable account");
+        assert_eq!(encoded["created_at"], "2024-03-05T12:34:56.000Z");
+        assert_eq!(encoded["language"], "en");
+        assert_eq!(encoded["location"], "Oslo");
+        assert_eq!(encoded["birthday"], "1990-04-12");
+        assert_eq!(encoded["avatar_blurhash"], "LEHV6nWB2yk8pyo0adR*.7kCMdnj");
+        assert_eq!(encoded["banner_blurhash"], "LKO2?U%2Tw=w]~RBVZRi};RPxuwH");
+        let decoded: Account = serde_json::from_value(encoded).expect("round trip");
+        assert_eq!(decoded, account);
+
+        // Misskey spells the language member `lang`; the account model accepts both.
+        let aliased: Account =
+            serde_json::from_str(r#"{"id": "1", "acct": "alice", "lang": "fr"}"#)
+                .expect("language alias");
+        assert_eq!(aliased.language.as_deref(), Some("fr"));
+
+        let sparse: Account =
+            serde_json::from_str(r#"{"id": "1", "acct": "alice"}"#).expect("sparse account");
+        assert_eq!(sparse.created_at, None);
+        assert_eq!(sparse.language, None);
+        assert_eq!(sparse.location, None);
+        assert_eq!(sparse.birthday, None);
+        assert_eq!(sparse.avatar_blurhash, None);
+        assert_eq!(sparse.banner_blurhash, None);
     }
 
     #[test]

@@ -65,6 +65,12 @@ pub fn account(value: &Value) -> Option<Account> {
         following_count: number(value, "followingCount"),
         statuses_count: number(value, "notesCount"),
         last_status_at: None,
+        created_at: non_empty_string(value, "createdAt"),
+        language: non_empty_string(value, "lang"),
+        location: non_empty_string(value, "location"),
+        birthday: non_empty_string(value, "birthday"),
+        avatar_blurhash: non_empty_string(value, "avatarBlurhash"),
+        banner_blurhash: non_empty_string(value, "bannerBlurhash"),
         discoverable: value.get("isExplorable").and_then(Value::as_bool),
         indexable: None,
         noindex: None,
@@ -559,6 +565,11 @@ fn string(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// A string member that is absent, null or empty is unknown, never a present empty value.
+fn non_empty_string(value: &Value, key: &str) -> Option<String> {
+    string(value, key).filter(|text| !text.is_empty())
+}
+
 fn number(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
@@ -718,6 +729,56 @@ mod tests {
             "host": null
         });
         assert_eq!(account(&user).expect("account").acct, "alice");
+    }
+
+    #[test]
+    fn account_profile_extras_map_from_the_misskey_user() {
+        let user = serde_json::json!({
+            "id": "u1",
+            "username": "alice",
+            "createdAt": "2024-03-05T12:34:56.000Z",
+            "lang": "en",
+            "location": "Oslo",
+            "birthday": "1990-04-12",
+            "avatarBlurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+            "bannerBlurhash": "LKO2?U%2Tw=w]~RBVZRi};RPxuwH"
+        });
+
+        let parsed = account(&user).expect("account");
+
+        assert_eq!(
+            parsed.created_at.as_deref(),
+            Some("2024-03-05T12:34:56.000Z")
+        );
+        assert_eq!(parsed.language.as_deref(), Some("en"));
+        assert_eq!(parsed.location.as_deref(), Some("Oslo"));
+        assert_eq!(parsed.birthday.as_deref(), Some("1990-04-12"));
+        assert_eq!(
+            parsed.avatar_blurhash.as_deref(),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+        );
+        assert_eq!(
+            parsed.banner_blurhash.as_deref(),
+            Some("LKO2?U%2Tw=w]~RBVZRi};RPxuwH")
+        );
+
+        let sparse = serde_json::json!({
+            "id": "u2",
+            "username": "bob",
+            "createdAt": "",
+            "lang": null,
+            "location": "",
+            "birthday": null,
+            "avatarBlurhash": "",
+            "bannerBlurhash": null
+        });
+        let sparse = account(&sparse).expect("account");
+        assert_eq!(sparse.created_at, None);
+        assert_eq!(sparse.language, None);
+        assert_eq!(sparse.location, None);
+        assert_eq!(sparse.birthday, None);
+        assert_eq!(sparse.avatar_blurhash, None);
+        assert_eq!(sparse.banner_blurhash, None);
     }
 
     #[test]
