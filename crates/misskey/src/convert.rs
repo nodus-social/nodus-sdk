@@ -282,7 +282,11 @@ fn media(value: &Value) -> Option<MediaAttachment> {
             .get("comment")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        blurhash: None,
+        blurhash: value
+            .get("blurhash")
+            .and_then(Value::as_str)
+            .filter(|blurhash| !blurhash.is_empty())
+            .map(str::to_owned),
         meta_width: properties
             .and_then(|properties| properties.get("width"))
             .and_then(Value::as_u64)
@@ -666,6 +670,44 @@ mod tests {
         );
         assert_eq!(status.media_attachments[0].meta_width, Some(800));
         assert_eq!(status.media_attachments[0].meta_height, Some(600));
+    }
+
+    #[test]
+    fn drive_file_blurhash_survives_conversion_when_non_empty() {
+        let note = serde_json::json!({
+            "id": "n1",
+            "createdAt": "2026-11-12T03:00:00.000Z",
+            "text": "blurhash attachments",
+            "user": { "id": "u1", "username": "alice" },
+            "files": [
+                {
+                    "id": "f1",
+                    "type": "image/png",
+                    "url": "https://misskey.example/f1.png",
+                    "blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+                },
+                {
+                    "id": "f2",
+                    "type": "image/png",
+                    "url": "https://misskey.example/f2.png",
+                    "blurhash": ""
+                },
+                {
+                    "id": "f3",
+                    "type": "image/png",
+                    "url": "https://misskey.example/f3.png"
+                }
+            ]
+        });
+
+        let status = status(note).expect("status");
+
+        assert_eq!(
+            status.media_attachments[0].blurhash.as_deref(),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+        );
+        assert_eq!(status.media_attachments[1].blurhash, None);
+        assert_eq!(status.media_attachments[2].blurhash, None);
     }
 
     #[test]
