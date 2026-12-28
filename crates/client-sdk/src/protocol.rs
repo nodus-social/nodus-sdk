@@ -112,6 +112,12 @@ impl Protocol {
         }
     }
 
+    /// Whether this protocol natively supports server-side profile post and graph queries.
+    #[must_use]
+    pub const fn supports_server_profile_queries(self) -> bool {
+        matches!(self, Self::Nodus)
+    }
+
     /// The paths and token style for this protocol.
     #[must_use]
     pub const fn endpoints(self) -> Endpoints {

@@ -336,6 +336,37 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
             .await
     }
 
+    async fn account_statuses_query(
+        &self,
+        id: &LocalId,
+        query: &nodus_client_core::model::ProfilePostQuery,
+        params: PageParams,
+    ) -> Result<Page<Status>> {
+        use nodus_client_core::model::ProfilePostFilter;
+        let mut body = Self::body(&params);
+        body["userId"] = json!(id.0);
+        match query.filter {
+            ProfilePostFilter::All => {}
+            ProfilePostFilter::MediaOnly => {
+                body["withFiles"] = json!(true);
+            }
+            ProfilePostFilter::PostsOnly => {
+                body["withReplies"] = json!(false);
+                body["withRenotes"] = json!(false);
+            }
+            ProfilePostFilter::NoBoosts => {
+                body["withRenotes"] = json!(false);
+            }
+            ProfilePostFilter::RepliesOnly => {
+                body["withReplies"] = json!(true);
+            }
+        }
+        let page = self
+            .page_with_body("/api/users/notes", body, &params, convert::status)
+            .await?;
+        Ok(Page::new(query.apply_local(page.items)).with_next(page.next_max_id))
+    }
+
     fn featured_tags(
         &self,
         _id: &LocalId,

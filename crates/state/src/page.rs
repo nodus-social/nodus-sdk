@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use nodus_client_core::model::{
-    Account, Conversation, FeaturedTag, Filter, Notification, ScheduledStatus, SearchResults,
-    Status,
+    Account, Conversation, FeaturedTag, Filter, FollowListQuery, Notification, ProfilePostQuery,
+    ScheduledStatus, SearchResults, Status,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,12 @@ pub enum PageKind {
     Bookmarks,
     Followers(String),
     Following(String),
+    /// A profile's posts narrowed by filter and/or sort order.
+    AccountStatuses(String, ProfilePostQuery),
+    /// An account's followers narrowed by search, filter, and/or sort order.
+    FollowersFiltered(String, FollowListQuery),
+    /// An account's following narrowed by search, filter, and/or sort order.
+    FollowingFiltered(String, FollowListQuery),
     Mutes,
     Blocks,
     Scheduled,
@@ -37,6 +43,31 @@ pub enum PageKind {
     /// The instance pages this list by offset rather than by id, so its cursor is a
     /// number written as text — see `Sdk::ensure_page`.
     Directory(bool),
+}
+
+impl PageKind {
+    /// Builds the canonical cache key for an account's followers or following list.
+    ///
+    /// Default queries reuse [`Self::Followers`] / [`Self::Following`] so existing
+    /// cached pages are shared without duplication.
+    #[must_use]
+    pub fn follow_list(id: impl Into<String>, followers: bool, query: &FollowListQuery) -> Self {
+        let id = id.into();
+        if query.is_default() {
+            if followers {
+                Self::Followers(id)
+            } else {
+                Self::Following(id)
+            }
+        } else {
+            let normalized = query.normalized();
+            if followers {
+                Self::FollowersFiltered(id, normalized)
+            } else {
+                Self::FollowingFiltered(id, normalized)
+            }
+        }
+    }
 }
 
 /// The contents of one page.

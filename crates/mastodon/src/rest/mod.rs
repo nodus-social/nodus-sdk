@@ -481,7 +481,9 @@ fn apply_page_params(url: &mut Url, params: &PageParams) {
     if let Some(limit) = params.limit {
         query.append_pair("limit", &limit.to_string());
     }
-    if let Some(max_id) = &params.max_id {
+    if let Some(offset) = params.cursor_offset() {
+        query.append_pair("offset", &offset.to_string());
+    } else if let Some(max_id) = &params.max_id {
         query.append_pair("max_id", max_id);
     }
     if let Some(since_id) = &params.since_id {
@@ -489,7 +491,7 @@ fn apply_page_params(url: &mut Url, params: &PageParams) {
     }
 }
 
-/// The `max_id` cursor of a `Link` header's `rel="next"` entry, if any.
+/// The `max_id` (or `"offset:<n>"`) cursor of a `Link` header's `rel="next"` entry, if any.
 ///
 /// A target may be absolute or relative to the request URL. A header without a
 /// `rel="next"` entry is a final page, not a reason to fall back to the last item.
@@ -506,6 +508,12 @@ fn next_max_id_from_link(header: &str, base: &Url) -> Option<String> {
             .find_map(|(name, value)| (name == "max_id").then(|| value.into_owned()))
         {
             return Some(max_id);
+        }
+        if let Some(offset) = url.query_pairs().find_map(|(name, value)| {
+            (name == "offset" && !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
+                .then(|| format!("offset:{value}"))
+        }) {
+            return Some(offset);
         }
     }
     None
@@ -791,5 +799,26 @@ mod tests {
                 .is_err()
         );
         assert!(client.url_segments(&["api", "v1", "statuses", ""]).is_err());
+    }
+
+    #[test]
+    fn offset_cursor_round_trips_through_page_url_and_link_header() {
+        let instance = Instance::parse("https://nodus.example").expect("valid instance");
+        let params = PageParams::after("offset:40", 40);
+        let client = RestInstance::with_transport(&instance, "tok", DummyTransport);
+        let url = client
+            .page_url("/api/v1/accounts/1/followers", &params)
+            .expect("valid page url");
+        assert_eq!(
+            url.as_str(),
+            "https://nodus.example/api/v1/accounts/1/followers?limit=40&offset=40"
+        );
+
+        let page = fetch_account_page(
+            ACCOUNT_PAGE,
+            Some(r#"</api/v1/accounts/1/followers?offset=40&limit=40&filter=remote>; rel="next""#),
+            &PageParams::first(40),
+        );
+        assert_eq!(page.next_max_id.as_deref(), Some("offset:40"));
     }
 }

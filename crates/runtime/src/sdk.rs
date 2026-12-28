@@ -9,9 +9,11 @@ use nodus_client_core::actions::{
     AccountActions, Browse, FilterActions, HighlightActions, ScheduleActions, Search as SearchApi,
 };
 use nodus_client_core::model::{
-    Account, Context, List, LocalId, Notification, Page, ScheduledStatus, SearchResults, Status,
+    Account, Context, FollowListQuery, FollowListView, List, LocalId, Notification, Page,
+    PageParams, ProfilePostQuery, ProfilePostsView, Relationship, ScheduledStatus, SearchResults,
+    Status,
 };
-use nodus_client_core::{InstanceApi, PageParams, StreamKind};
+use nodus_client_core::{InstanceApi, StreamKind};
 use nodus_persist::{CacheKey, Persistence};
 use nodus_protocol::Capabilities;
 use nodus_shared::{AccountFeed, EventBatch, PostFeed};
@@ -35,7 +37,7 @@ mod search;
 /// Smaller than a manual load: a tick exists to keep the newest page current, and
 /// a user scrolling wants the next page on demand rather than a deeper prefetch
 /// they may never read.
-const TIMELINE_PAGE: u16 = 20;
+const TIMELINE_PAGE: u16 = 10;
 
 /// What one background tick did.
 ///
@@ -1358,6 +1360,30 @@ where
                     .map_err(SdkError::Instance)?;
                 (PageItems::Accounts(page.items), page.next_max_id)
             }
+            PageKind::AccountStatuses(id, query) => {
+                let page = self
+                    .instance
+                    .account_statuses_query(&LocalId(id.clone()), query, params)
+                    .await
+                    .map_err(SdkError::Instance)?;
+                (PageItems::Statuses(page.items), page.next_max_id)
+            }
+            PageKind::FollowersFiltered(id, query) => {
+                let page = self
+                    .instance
+                    .followers_query(&LocalId(id.clone()), query, params)
+                    .await
+                    .map_err(SdkError::Instance)?;
+                (PageItems::Accounts(page.items), page.next_max_id)
+            }
+            PageKind::FollowingFiltered(id, query) => {
+                let page = self
+                    .instance
+                    .following_query(&LocalId(id.clone()), query, params)
+                    .await
+                    .map_err(SdkError::Instance)?;
+                (PageItems::Accounts(page.items), page.next_max_id)
+            }
             PageKind::Mutes => {
                 let page = InstanceApi::mutes(&self.instance, params)
                     .await
@@ -1389,6 +1415,84 @@ where
             PageKind::Filters | PageKind::FeaturedTags => self.settings_items(kind).await?,
         };
         Ok(answer)
+    }
+
+    /// Matrix-style UI projection for a profile's Posts tab.
+    ///
+    /// Reads the account's real `statuses_count` for the count label, uses the cached
+    /// default timeline when `query` is default, and otherwise reads the query-keyed
+    /// [`PageKind::AccountStatuses`] page (falling back to the cached default timeline
+    /// when a non-Nodus server filters locally).
+    #[must_use]
+    pub fn read_profile_posts(
+        &self,
+        id: &str,
+        query: ProfilePostQuery,
+        server_driven: bool,
+    ) -> ProfilePostsView {
+        let total = self.read_account(id).map(|account| account.statuses_count);
+        if query.is_default() {
+            let (items, next_cursor) = self.read_timeline(&TimelineRequest::Account(id));
+            return ProfilePostsView::project(items, total, next_cursor, query, true);
+        }
+        if server_driven {
+            let kind = PageKind::AccountStatuses(id.to_owned(), query);
+            if let Some(entry) = self.page(&kind)
+                && let PageItems::Statuses(items) = entry.items
+            {
+                return ProfilePostsView::project(items, total, entry.cursor, query, true);
+            }
+            return ProfilePostsView::project(Vec::new(), total, None, query, true);
+        }
+        let (items, next_cursor) = self.read_timeline(&TimelineRequest::Account(id));
+        ProfilePostsView::project(items, total, next_cursor, query, false)
+    }
+
+    /// Matrix-style UI projection for an account's Followers or Following list.
+    #[must_use]
+    pub fn read_follow_list(
+        &self,
+        id: &str,
+        followers: bool,
+        query: &FollowListQuery,
+        server_driven: bool,
+        relationships: &std::collections::HashMap<String, Relationship>,
+        local_host: &str,
+    ) -> FollowListView {
+        let total = self.read_account(id).map(|account| {
+            if followers {
+                account.followers_count
+            } else {
+                account.following_count
+            }
+        });
+        let kind = if server_driven || query.is_default() {
+            PageKind::follow_list(id.to_owned(), followers, query)
+        } else if followers {
+            PageKind::Followers(id.to_owned())
+        } else {
+            PageKind::Following(id.to_owned())
+        };
+        let (items, next_cursor) = match self.page(&kind) {
+            Some(PageEntry {
+                items: PageItems::Accounts(items),
+                cursor,
+                ..
+            }) => (items, cursor),
+            _ => (Vec::new(), None),
+        };
+        let peers = std::collections::HashSet::new();
+        FollowListView::project(
+            items,
+            total,
+            next_cursor,
+            query,
+            server_driven,
+            relationships,
+            &peers,
+            local_host,
+            "",
+        )
     }
 }
 

@@ -163,6 +163,19 @@ pub trait AccountActions {
         params: PageParams,
     ) -> impl Future<Output = Result<Page<Account>, Self::Error>>;
 
+    /// Who follows `id`, with optional server-side search, filter, and sort.
+    ///
+    /// Transports that support server-side graph queries override this; the default
+    /// delegates to [`Self::followers`].
+    fn followers_query(
+        &self,
+        id: &LocalId,
+        _query: &crate::model::FollowListQuery,
+        params: PageParams,
+    ) -> impl Future<Output = Result<Page<Account>, Self::Error>> {
+        self.followers(id, params)
+    }
+
     /// Who `id` follows.
     fn follow_requests(&self) -> impl Future<Output = Result<Vec<Account>, Self::Error>>;
 
@@ -188,6 +201,19 @@ pub trait AccountActions {
         id: &LocalId,
         params: PageParams,
     ) -> impl Future<Output = Result<Page<Account>, Self::Error>>;
+
+    /// Who `id` follows, with optional server-side search, filter, and sort.
+    ///
+    /// Transports that support server-side graph queries override this; the default
+    /// delegates to [`Self::following`].
+    fn following_query(
+        &self,
+        id: &LocalId,
+        _query: &crate::model::FollowListQuery,
+        params: PageParams,
+    ) -> impl Future<Output = Result<Page<Account>, Self::Error>> {
+        self.following(id, params)
+    }
 
     /// Changes the signed-in account's own profile.
     ///

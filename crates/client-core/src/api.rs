@@ -104,6 +104,23 @@ pub trait InstanceApi {
         params: PageParams,
     ) -> impl Future<Output = Result<Page<Status>, Self::Error>>;
 
+    /// An account's statuses with optional filter and sort parameters.
+    ///
+    /// Transports that support server-side filtering override this; the default fetches
+    /// an unfiltered page and applies [`crate::model::ProfilePostQuery::apply_local`].
+    fn account_statuses_query(
+        &self,
+        id: &LocalId,
+        query: &crate::model::ProfilePostQuery,
+        params: PageParams,
+    ) -> impl Future<Output = Result<Page<Status>, Self::Error>> {
+        let query = *query;
+        async move {
+            let page = self.account_statuses(id, params).await?;
+            Ok(Page::new(query.apply_local(page.items)).with_next(page.next_max_id))
+        }
+    }
+
     /// The tags an account has pinned to its profile.
     ///
     /// Public on Mastodon, so a profile page can paint it for any account the

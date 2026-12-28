@@ -107,6 +107,35 @@ impl<T: Transport> InstanceApi for RestInstance<T> {
         self.fetch_page(self.get(url), &params).await
     }
 
+    async fn account_statuses_query(
+        &self,
+        id: &LocalId,
+        query: &crate::model::ProfilePostQuery,
+        params: PageParams,
+    ) -> Result<Page<Status>> {
+        let mut url =
+            self.page_url_segments(&["api", "v1", "accounts", &id.0, "statuses"], &params)?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if query.filter.only_media() {
+                pairs.append_pair("only_media", "true");
+            }
+            if query.filter.exclude_replies() {
+                pairs.append_pair("exclude_replies", "true");
+            }
+            if query.filter.exclude_reblogs() {
+                pairs.append_pair("exclude_reblogs", "true");
+            }
+            if query.filter.only_replies() {
+                pairs.append_pair("only_replies", "true");
+            }
+            if query.sort != crate::model::ProfilePostSort::Newest {
+                pairs.append_pair("sort", query.sort.as_str());
+            }
+        }
+        self.fetch_page(self.get(url), &params).await
+    }
+
     async fn featured_tags(&self, id: &LocalId) -> Result<Vec<FeaturedTag>> {
         HighlightActions::featured_tags(self, id).await
     }

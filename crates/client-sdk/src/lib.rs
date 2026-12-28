@@ -21,6 +21,10 @@
 
 pub use nodus_client_core as core;
 pub use nodus_client_core::InstanceApi;
+pub use nodus_client_core::model::{
+    FollowListFilter, FollowListQuery, FollowListSort, FollowListView, ProfilePostFilter,
+    ProfilePostQuery, ProfilePostSort, ProfilePostsView,
+};
 pub use nodus_persist::{CacheKey, MemoryPersistence, Persistence, PersistenceError};
 pub use nodus_runtime::{
     Answer, Budget, Clock, Drive, Driver, FixedClock, Headless, Plan, Reads, Scheduler, Sdk,

@@ -16,6 +16,7 @@ mod interaction;
 mod markers;
 mod migration;
 mod preferences;
+mod profile_query;
 mod schedule;
 mod settings;
 mod stream;
@@ -50,6 +51,10 @@ pub use migration::{AccountAlias, MigrationRefusal, MovedAccount};
 pub use preferences::{
     ExpandMedia, PreferenceRefusal, Preferences, PreferencesPatch, QuotePolicy,
     UnknownPreferenceValue,
+};
+pub use profile_query::{
+    FollowListFilter, FollowListQuery, FollowListSort, FollowListView, ProfilePostFilter,
+    ProfilePostQuery, ProfilePostSort, ProfilePostsView,
 };
 pub use schedule::{ScheduledParams, ScheduledStatus};
 pub use settings::Announcement;
@@ -821,6 +826,15 @@ impl PageParams {
             limit: Some(limit),
             ..Self::default()
         }
+    }
+
+    /// Parses an `"offset:<n>"` cursor encoded inside [`Self::max_id`].
+    #[must_use]
+    pub fn cursor_offset(&self) -> Option<u32> {
+        self.max_id
+            .as_deref()
+            .and_then(|cursor| cursor.strip_prefix("offset:"))
+            .and_then(|digits| digits.parse::<u32>().ok())
     }
 }
 

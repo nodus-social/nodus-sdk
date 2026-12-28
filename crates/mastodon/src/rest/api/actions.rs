@@ -270,6 +270,18 @@ impl<T: Transport> AccountActions for RestInstance<T> {
         self.fetch_page(self.get(url), &params).await
     }
 
+    async fn followers_query(
+        &self,
+        id: &LocalId,
+        query: &crate::model::FollowListQuery,
+        params: PageParams,
+    ) -> Result<Page<crate::model::Account>> {
+        let mut url =
+            self.page_url_segments(&["api", "v1", "accounts", &id.0, "followers"], &params)?;
+        apply_follow_query(&mut url, query);
+        self.fetch_page(self.get(url), &params).await
+    }
+
     async fn following(
         &self,
         id: &LocalId,
@@ -278,6 +290,32 @@ impl<T: Transport> AccountActions for RestInstance<T> {
         let url =
             self.page_url_segments(&["api", "v1", "accounts", &id.0, "following"], &params)?;
         self.fetch_page(self.get(url), &params).await
+    }
+
+    async fn following_query(
+        &self,
+        id: &LocalId,
+        query: &crate::model::FollowListQuery,
+        params: PageParams,
+    ) -> Result<Page<crate::model::Account>> {
+        let mut url =
+            self.page_url_segments(&["api", "v1", "accounts", &id.0, "following"], &params)?;
+        apply_follow_query(&mut url, query);
+        self.fetch_page(self.get(url), &params).await
+    }
+}
+
+fn apply_follow_query(url: &mut url::Url, query: &crate::model::FollowListQuery) {
+    let mut pairs = url.query_pairs_mut();
+    let trimmed = query.q.trim();
+    if !trimmed.is_empty() {
+        pairs.append_pair("q", trimmed);
+    }
+    if query.filter != crate::model::FollowListFilter::All {
+        pairs.append_pair("filter", query.filter.as_str());
+    }
+    if query.sort != crate::model::FollowListSort::Default {
+        pairs.append_pair("sort", query.sort.as_str());
     }
 }
 
