@@ -10,6 +10,7 @@ use nodus_protocol::Capabilities;
 use nodus_shared::{AccountFeed, AccountItem, PostFeed, PostItem};
 
 use crate::handle::Handle;
+use crate::linked_chunk::{Chunk, GapToken, LinkedChunk};
 use crate::page::{PageEntry, PageKind};
 
 /// The signed-in account, as far as the client is concerned.
@@ -248,6 +249,9 @@ pub struct TimelinePage {
     pub status_ids: Vec<String>,
     /// Cursor for older items (`max_id`).
     pub max_id: Option<String>,
+    /// Explicit pagination gaps inserted when a head refresh does not overlap held history.
+    #[serde(default)]
+    pub gaps: Vec<GapToken>,
     /// When this page was fetched, in Unix milliseconds.
     ///
     /// A page without a timestamp cannot be judged stale, so it is stamped even when
@@ -270,6 +274,95 @@ impl TimelinePage {
                 .filter(|id| !known.contains(id)),
         );
         self.max_id = older.max_id;
+    }
+
+    /// Merges a fresh head page at the front without wiping scrolled history.
+    ///
+    /// If `fresh` overlaps held ids, they stitch seamlessly. If disjoint and `fresh.max_id`
+    /// is present, a [`GapToken`] is recorded so callers can fetch the missing window later.
+    pub fn merge_head(&mut self, fresh: Self) -> Option<GapToken> {
+        if self.status_ids.is_empty() {
+            *self = fresh;
+            return None;
+        }
+        let next_gap_id = self.gaps.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        let candidate_gap = fresh.max_id.clone().map(|max_id| GapToken {
+            id: next_gap_id,
+            max_id,
+        });
+        let mut lc =
+            LinkedChunk::<String, GapToken>::from_items(std::mem::take(&mut self.status_ids));
+        let inserted = lc.push_front_page(fresh.status_ids, candidate_gap.clone());
+        self.status_ids = lc.items().cloned().collect();
+        self.fetched_at = fresh.fetched_at.or(self.fetched_at);
+        if inserted {
+            if let Some(gap) = candidate_gap {
+                self.gaps.push(gap.clone());
+                return Some(gap);
+            }
+        }
+        None
+    }
+
+    /// Prepends one live status id if it is not already present.
+    pub fn prepend_live(&mut self, id: String) -> bool {
+        if self.status_ids.iter().any(|held| held == &id) {
+            return false;
+        }
+        self.status_ids.insert(0, id);
+        true
+    }
+
+    /// Resolves one recorded gap with fetched ids and an optional continuation cursor.
+    pub fn fill_gap(
+        &mut self,
+        gap_id: u64,
+        fetched: Vec<String>,
+        next_cursor: Option<String>,
+    ) -> bool {
+        let Some(pos) = self.gaps.iter().position(|g| g.id == gap_id) else {
+            return false;
+        };
+        let mut lc = LinkedChunk::<String, GapToken>::new();
+        let mut chunks_items = std::mem::take(&mut self.status_ids);
+        let gap = self.gaps.remove(pos);
+        // Split at the first item whose id is strictly smaller? Keep order via linked chunk:
+        // prepend the fetched items before the existing history when they don't overlap,
+        // or stitch inline with deduplication.
+        if !chunks_items.is_empty() {
+            lc = LinkedChunk::from_items(std::mem::take(&mut chunks_items));
+        }
+        let next_gap_id = self.gaps.iter().map(|g| g.id).max().unwrap_or(gap.id) + 1;
+        let cont_gap = next_cursor.map(|max_id| GapToken {
+            id: next_gap_id,
+            max_id,
+        });
+        let overlapped = !fetched.is_empty() && fetched.iter().any(|id| lc.contains(id));
+        let mut deduped = Vec::with_capacity(fetched.len());
+        for id in fetched {
+            if !lc.contains(&id) && !deduped.contains(&id) {
+                deduped.push(id);
+            }
+        }
+        let mut built = Vec::new();
+        if !deduped.is_empty() {
+            built.push(Chunk::Items(deduped));
+        }
+        if !overlapped {
+            if let Some(ref next) = cont_gap {
+                built.push(Chunk::Gap(next.clone()));
+                self.gaps.insert(pos, next.clone());
+            }
+        }
+        let mut all_ids = Vec::new();
+        for chunk in built {
+            if let Chunk::Items(items) = chunk {
+                all_ids.extend(items);
+            }
+        }
+        all_ids.extend(lc.items().cloned());
+        self.status_ids = all_ids;
+        true
     }
 
     /// The cursor to request the next (older) page.
@@ -336,6 +429,18 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Coalesces notifications across the core entity and page handles during `f`.
+    pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.statuses.batch(|| {
+            self.accounts.batch(|| {
+                self.pages.batch(|| {
+                    self.timelines
+                        .batch(|| self.paginators.batch(|| self.send_queue.batch(f)))
+                })
+            })
+        })
+    }
+
     /// Subscribes to updates of a single timeline key.
     pub fn subscribe_timeline<F>(&self, key: TimelineKey, callback: F) -> crate::Subscription
     where

@@ -178,6 +178,217 @@ pub struct ProfilePostQuery {
     pub sort: ProfilePostSort,
 }
 
+/// Compact data-oriented sort/filter projection for a [`Status`]
+/// (inspired by `matrix-sdk-ui::room_list_service::RoomListItem`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusIndexEntry<'a> {
+    /// Original slice index.
+    pub index: usize,
+    /// Sort timestamp (RFC3339 string slice).
+    pub created_at: &'a str,
+    /// Favourite count of the displayed post (or boosted inner post).
+    pub favourites_count: u64,
+    /// Boost count of the displayed post (or boosted inner post).
+    pub reblogs_count: u64,
+    /// Whether the status is a reply.
+    pub is_reply: bool,
+    /// Whether the status is a boost wrapper.
+    pub is_boost: bool,
+    /// Whether the status carries attached media.
+    pub has_media: bool,
+}
+
+impl<'a> StatusIndexEntry<'a> {
+    /// Extracts compact filter/sort keys from `status` without cloning it.
+    #[must_use]
+    pub fn from_status(index: usize, status: &'a Status) -> Self {
+        let inner = status.reblog.as_deref().unwrap_or(status);
+        Self {
+            index,
+            created_at: status.created_at.as_str(),
+            favourites_count: inner.favourites_count,
+            reblogs_count: inner.reblogs_count,
+            is_reply: status.in_reply_to_id.is_some(),
+            is_boost: status.reblog.is_some(),
+            has_media: !inner.media_attachments.is_empty(),
+        }
+    }
+}
+
+const FLAG_LOCAL: u8 = 1 << 0;
+const FLAG_FOLLOWING: u8 = 1 << 1;
+const FLAG_FOLLOWED_BY: u8 = 1 << 2;
+const FLAG_MUTUAL: u8 = 1 << 3;
+
+/// Compact data-oriented sort/filter projection for an [`Account`]
+/// (inspired by `matrix-sdk-ui::room_list_service::RoomListItem`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIndexEntry<'a> {
+    /// Original slice index.
+    pub index: usize,
+    /// Followers count for numeric sorting.
+    pub followers_count: u64,
+    /// Lowercased display name (falling back to handle) for A–Z sorting.
+    pub sort_name: String,
+    /// Lowercased handle for search matching.
+    pub acct_lower: String,
+    /// Last status date slice for recency sorting.
+    pub last_status_at: Option<&'a str>,
+    /// Packed boolean attributes (`FLAG_LOCAL`, `FLAG_FOLLOWING`, `FLAG_FOLLOWED_BY`, `FLAG_MUTUAL`).
+    flags: u8,
+}
+
+impl<'a> AccountIndexEntry<'a> {
+    /// Extracts compact filter/sort keys from `account` without cloning it.
+    #[must_use]
+    pub fn from_account(
+        index: usize,
+        account: &'a Account,
+        rel: Option<&Relationship>,
+        peer_mutual: bool,
+        local_host: &str,
+    ) -> Self {
+        let is_local = match account.acct.trim_start_matches('@').split_once('@') {
+            Some((_, host)) => !local_host.is_empty() && host.eq_ignore_ascii_case(local_host),
+            None => true,
+        };
+        let following = rel.is_some_and(|r| r.following);
+        let followed_by = rel.is_some_and(|r| r.followed_by);
+        let is_mutual = (following && followed_by) || peer_mutual;
+        let mut flags = 0_u8;
+        if is_local {
+            flags |= FLAG_LOCAL;
+        }
+        if following {
+            flags |= FLAG_FOLLOWING;
+        }
+        if followed_by {
+            flags |= FLAG_FOLLOWED_BY;
+        }
+        if is_mutual {
+            flags |= FLAG_MUTUAL;
+        }
+        let sort_src = if account.display_name.is_empty() {
+            account.acct.as_str()
+        } else {
+            account.display_name.as_str()
+        };
+        Self {
+            index,
+            followers_count: account.followers_count,
+            sort_name: sort_src.to_ascii_lowercase(),
+            acct_lower: account.acct.to_ascii_lowercase(),
+            last_status_at: account.last_status_at.as_deref(),
+            flags,
+        }
+    }
+
+    /// Whether the account belongs to the local instance.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        self.flags & FLAG_LOCAL != 0
+    }
+
+    /// Whether the viewer follows this account.
+    #[must_use]
+    pub const fn following(&self) -> bool {
+        self.flags & FLAG_FOLLOWING != 0
+    }
+
+    /// Whether this account follows the viewer.
+    #[must_use]
+    pub const fn followed_by(&self) -> bool {
+        self.flags & FLAG_FOLLOWED_BY != 0
+    }
+
+    /// Whether the account is a mutual follow.
+    #[must_use]
+    pub const fn is_mutual(&self) -> bool {
+        self.flags & FLAG_MUTUAL != 0
+    }
+}
+
+/// Filters and sorts status indices over compact [`StatusIndexEntry`] records without cloning statuses.
+#[must_use]
+pub fn project_status_indices(statuses: &[Status], query: ProfilePostQuery) -> Vec<usize> {
+    let mut entries: Vec<StatusIndexEntry<'_>> = statuses
+        .iter()
+        .enumerate()
+        .map(|(i, s)| StatusIndexEntry::from_status(i, s))
+        .filter(|e| match query.filter {
+            ProfilePostFilter::All => true,
+            ProfilePostFilter::PostsOnly => !e.is_reply && !e.is_boost,
+            ProfilePostFilter::RepliesOnly => e.is_reply,
+            ProfilePostFilter::MediaOnly => e.has_media,
+            ProfilePostFilter::NoBoosts => !e.is_boost,
+        })
+        .collect();
+    match query.sort {
+        ProfilePostSort::Newest => entries.sort_by(|a, b| b.created_at.cmp(a.created_at)),
+        ProfilePostSort::Oldest => entries.sort_by(|a, b| a.created_at.cmp(b.created_at)),
+        ProfilePostSort::MostLiked => entries.sort_by(|a, b| {
+            b.favourites_count
+                .cmp(&a.favourites_count)
+                .then_with(|| b.created_at.cmp(a.created_at))
+        }),
+        ProfilePostSort::MostBoosted => entries.sort_by(|a, b| {
+            b.reblogs_count
+                .cmp(&a.reblogs_count)
+                .then_with(|| b.created_at.cmp(a.created_at))
+        }),
+    }
+    entries.into_iter().map(|e| e.index).collect()
+}
+
+/// Filters and sorts account indices over compact [`AccountIndexEntry`] records without cloning accounts.
+#[must_use]
+pub fn project_account_indices(
+    accounts: &[Account],
+    query: &FollowListQuery,
+    relationships: Option<&HashMap<String, Relationship>>,
+    peer_ids: &HashSet<String>,
+    local_host: &str,
+) -> Vec<usize> {
+    let q = query.q.trim().to_ascii_lowercase();
+    let mut entries: Vec<AccountIndexEntry<'_>> = accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let rel = relationships.and_then(|map| map.get(&a.id));
+            AccountIndexEntry::from_account(i, a, rel, peer_ids.contains(&a.id), local_host)
+        })
+        .filter(|e| {
+            if !q.is_empty() && !e.acct_lower.contains(&q) && !e.sort_name.contains(&q) {
+                return false;
+            }
+            match query.filter {
+                FollowListFilter::All => true,
+                FollowListFilter::Mutuals => e.is_mutual(),
+                FollowListFilter::FollowsYou => e.followed_by(),
+                FollowListFilter::YouFollow => e.following(),
+                FollowListFilter::Local => e.is_local(),
+                FollowListFilter::Remote => !e.is_local(),
+            }
+        })
+        .collect();
+    match query.sort {
+        FollowListSort::Default => {}
+        FollowListSort::MostFollowers => {
+            entries.sort_by_key(|e| core::cmp::Reverse(e.followers_count));
+        }
+        FollowListSort::FewestFollowers => {
+            entries.sort_by_key(|e| e.followers_count);
+        }
+        FollowListSort::NameAsc => {
+            entries.sort_by(|a, b| a.sort_name.cmp(&b.sort_name));
+        }
+        FollowListSort::RecentlyActive => {
+            entries.sort_by(|a, b| b.last_status_at.cmp(&a.last_status_at));
+        }
+    }
+    entries.into_iter().map(|e| e.index).collect()
+}
+
 impl ProfilePostQuery {
     /// True when both filter and sort are at their defaults.
     #[must_use]
@@ -189,25 +400,12 @@ impl ProfilePostQuery {
     /// Applies the filter and sort order locally (used for non-Nodus compatibility).
     #[must_use]
     pub fn apply_local(self, statuses: Vec<Status>) -> Vec<Status> {
-        let mut out: Vec<Status> = statuses
+        let indices = project_status_indices(&statuses, self);
+        let mut slots: Vec<Option<Status>> = statuses.into_iter().map(Some).collect();
+        indices
             .into_iter()
-            .filter(|s| self.filter.matches(s))
-            .collect();
-        match self.sort {
-            ProfilePostSort::Newest => out.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
-            ProfilePostSort::Oldest => out.sort_by(|a, b| a.created_at.cmp(&b.created_at)),
-            ProfilePostSort::MostLiked => out.sort_by(|a, b| {
-                let af = a.reblog.as_deref().unwrap_or(a).favourites_count;
-                let bf = b.reblog.as_deref().unwrap_or(b).favourites_count;
-                bf.cmp(&af).then_with(|| b.created_at.cmp(&a.created_at))
-            }),
-            ProfilePostSort::MostBoosted => out.sort_by(|a, b| {
-                let ar = a.reblog.as_deref().unwrap_or(a).reblogs_count;
-                let br = b.reblog.as_deref().unwrap_or(b).reblogs_count;
-                br.cmp(&ar).then_with(|| b.created_at.cmp(&a.created_at))
-            }),
-        }
-        out
+            .filter_map(|i| slots[i].take())
+            .collect()
     }
 }
 
@@ -397,64 +595,13 @@ impl FollowListQuery {
         peer_ids: &HashSet<String>,
         local_host: &str,
     ) -> Vec<Account> {
-        let q = self.q.trim().to_ascii_lowercase();
-        let mut list: Vec<Account> = accounts
+        let indices =
+            project_account_indices(&accounts, self, Some(relationships), peer_ids, local_host);
+        let mut slots: Vec<Option<Account>> = accounts.into_iter().map(Some).collect();
+        indices
             .into_iter()
-            .filter(|account| {
-                if !q.is_empty()
-                    && !account.acct.to_ascii_lowercase().contains(&q)
-                    && !account.display_name.to_ascii_lowercase().contains(&q)
-                {
-                    return false;
-                }
-                let rel = relationships.get(&account.id);
-                let is_mutual = rel.is_some_and(|r| r.following && r.followed_by)
-                    || peer_ids.contains(&account.id);
-                let is_local = match account.acct.trim_start_matches('@').split_once('@') {
-                    Some((_, host)) => {
-                        !local_host.is_empty() && host.eq_ignore_ascii_case(local_host)
-                    }
-                    None => true,
-                };
-                match self.filter {
-                    FollowListFilter::All => true,
-                    FollowListFilter::Mutuals => is_mutual,
-                    FollowListFilter::FollowsYou => rel.is_some_and(|r| r.followed_by),
-                    FollowListFilter::YouFollow => rel.is_some_and(|r| r.following),
-                    FollowListFilter::Local => is_local,
-                    FollowListFilter::Remote => !is_local,
-                }
-            })
-            .collect();
-
-        match self.sort {
-            FollowListSort::Default => {}
-            FollowListSort::MostFollowers => {
-                list.sort_by_key(|a| core::cmp::Reverse(a.followers_count));
-            }
-            FollowListSort::FewestFollowers => {
-                list.sort_by_key(|a| a.followers_count);
-            }
-            FollowListSort::NameAsc => {
-                list.sort_by(|a, b| {
-                    let an = if a.display_name.is_empty() {
-                        &a.acct
-                    } else {
-                        &a.display_name
-                    };
-                    let bn = if b.display_name.is_empty() {
-                        &b.acct
-                    } else {
-                        &b.display_name
-                    };
-                    an.to_ascii_lowercase().cmp(&bn.to_ascii_lowercase())
-                });
-            }
-            FollowListSort::RecentlyActive => {
-                list.sort_by(|a, b| b.last_status_at.cmp(&a.last_status_at));
-            }
-        }
-        list
+            .filter_map(|i| slots[i].take())
+            .collect()
     }
 }
 

@@ -659,6 +659,8 @@ name = "nodus-persist"
 version = "0.1.0"
 dependencies = [
  "nodus-state",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

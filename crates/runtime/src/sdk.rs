@@ -21,7 +21,7 @@ use nodus_shared::{AccountFeed, EventBatch, PostFeed};
 use nodus_state::page::{PageEntry, PageItems, PageKind, PaginationState};
 use nodus_state::{
     AppState, CacheLimits, CacheStats, Command, Discovery, FeedState, LruIndex, PostFeedState,
-    Session, StreamState, SyncConsent, Timeline, TimelinePage, TimelineRequest,
+    Session, StreamState, SyncConsent, Timeline, TimelineKey, TimelinePage, TimelineRequest,
 };
 
 use nodus_client_core::model::Conversation;
@@ -91,10 +91,44 @@ pub struct Sdk<I, D, P, C> {
     status_lru: RefCell<LruIndex<String>>,
     account_lru: RefCell<LruIndex<String>>,
     in_flight_pages: RefCell<HashSet<(PageKind, Option<String>)>>,
+    in_flight_timelines: RefCell<HashSet<(TimelineKey, Option<String>)>>,
     pub(crate) send_seq: Cell<u64>,
+    pub(crate) flushing_send_queue: Cell<bool>,
+}
+
+/// Weak handle to a shared [`Sdk`], preventing strong-reference cycles in long-lived
+/// browser callbacks (inspired by `matrix-sdk::WeakClient`).
+pub struct WeakSdk<I, D, P, C>(std::rc::Weak<Sdk<I, D, P, C>>);
+
+impl<I, D, P, C> Clone for WeakSdk<I, D, P, C> {
+    fn clone(&self) -> Self {
+        Self(std::rc::Weak::clone(&self.0))
+    }
+}
+
+impl<I, D, P, C> std::fmt::Debug for WeakSdk<I, D, P, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WeakSdk")
+            .field(&self.0.strong_count())
+            .finish()
+    }
+}
+
+impl<I, D, P, C> WeakSdk<I, D, P, C> {
+    /// Upgrades to a strong [`std::rc::Rc<Sdk>`] if the SDK is still alive.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<std::rc::Rc<Sdk<I, D, P, C>>> {
+        self.0.upgrade()
+    }
 }
 
 impl<I, D, P, C> Sdk<I, D, P, C> {
+    /// Downgrades a shared SDK reference into a [`WeakSdk`].
+    #[must_use]
+    pub fn downgrade(this: &std::rc::Rc<Self>) -> WeakSdk<I, D, P, C> {
+        WeakSdk(std::rc::Rc::downgrade(this))
+    }
+
     /// Builds an SDK from its ports.
     pub fn new(instance: I, discovery: D, persistence: P, clock: C) -> Self {
         Self {
@@ -109,7 +143,9 @@ impl<I, D, P, C> Sdk<I, D, P, C> {
             status_lru: RefCell::new(LruIndex::default()),
             account_lru: RefCell::new(LruIndex::default()),
             in_flight_pages: RefCell::new(HashSet::new()),
+            in_flight_timelines: RefCell::new(HashSet::new()),
             send_seq: Cell::new(0),
+            flushing_send_queue: Cell::new(false),
         }
     }
 
@@ -461,6 +497,8 @@ where
         self.status_lru.borrow_mut().clear();
         self.account_lru.borrow_mut().clear();
         self.in_flight_pages.borrow_mut().clear();
+        self.in_flight_timelines.borrow_mut().clear();
+        self.flushing_send_queue.set(false);
         self.state.timelines.set(std::collections::HashMap::new());
         self.state.statuses.set(std::collections::HashMap::new());
         self.state.pages.set(std::collections::HashMap::new());
@@ -561,6 +599,40 @@ where
                     timelines.insert(key, page);
                 });
             }
+            Command::TimelineHeadMerged { which, tag, page } => {
+                self.state.timelines.update(|timelines| {
+                    let key = (which, tag);
+                    if let Some(held) = timelines.get_mut(&key) {
+                        held.merge_head(page);
+                    } else {
+                        timelines.insert(key, page);
+                    }
+                });
+            }
+            Command::TimelineGapFilled {
+                which,
+                tag,
+                gap_id,
+                status_ids,
+                next_cursor,
+            } => {
+                self.state.timelines.update(|timelines| {
+                    if let Some(held) = timelines.get_mut(&(which, tag)) {
+                        held.fill_gap(gap_id, status_ids, next_cursor);
+                    }
+                });
+            }
+            Command::TimelineLivePrepended {
+                which,
+                tag,
+                status_id,
+            } => {
+                self.state.timelines.update(|timelines| {
+                    if let Some(held) = timelines.get_mut(&(which, tag)) {
+                        held.prepend_live(status_id);
+                    }
+                });
+            }
             Command::StatusesUpserted { statuses } => {
                 self.upsert_status_trees(statuses);
             }
@@ -591,35 +663,37 @@ where
     }
 
     fn upsert_status_trees(&self, statuses: Vec<Status>) {
-        let mut accounts = Vec::new();
-        for status in &statuses {
-            push_status_accounts_bounded(status, &mut accounts, 0);
-        }
-        if !accounts.is_empty() {
+        self.state.batch(|| {
+            let mut accounts = Vec::new();
+            for status in &statuses {
+                push_status_accounts_bounded(status, &mut accounts, 0);
+            }
+            if !accounts.is_empty() {
+                {
+                    let mut lru = self.account_lru.borrow_mut();
+                    for account in &accounts {
+                        lru.touch(account.id.clone());
+                    }
+                }
+                self.state.accounts.update(|held| {
+                    for account in accounts {
+                        held.entry(account.id.clone()).or_insert(account);
+                    }
+                });
+            }
             {
-                let mut lru = self.account_lru.borrow_mut();
-                for account in &accounts {
-                    lru.touch(account.id.clone());
+                let mut lru = self.status_lru.borrow_mut();
+                for status in &statuses {
+                    lru.touch(status.id.clone());
                 }
             }
-            self.state.accounts.update(|held| {
-                for account in accounts {
-                    held.entry(account.id.clone()).or_insert(account);
+            self.state.statuses.update(|held| {
+                for status in statuses {
+                    insert_status_tree(held, status, 0);
                 }
             });
-        }
-        {
-            let mut lru = self.status_lru.borrow_mut();
-            for status in &statuses {
-                lru.touch(status.id.clone());
-            }
-        }
-        self.state.statuses.update(|held| {
-            for status in statuses {
-                insert_status_tree(held, status, 0);
-            }
+            self.evict_caches();
         });
-        self.evict_caches();
     }
 }
 
@@ -829,26 +903,129 @@ where
         let timeline_page = TimelinePage {
             status_ids: page.items.iter().map(|status| status.id.clone()).collect(),
             max_id: page.next_max_id,
+            gaps: Vec::new(),
             fetched_at: Some(self.clock.now_unix_millis()),
         };
         if self.session_epoch.get() != epoch {
             return Ok(timeline_page);
         }
 
-        // One write for the entities, one for the page: a page is ids, and the
-        // statuses it names live in exactly one place.
-        self.upsert_entities(page.items, Vec::new());
+        // One batched write for entities + page so subscribers fire once per handle.
+        self.state.batch(|| {
+            self.upsert_entities(page.items, Vec::new());
 
-        let (which, tag) = request.key();
-        self.dispatch(Command::TimelineLoaded {
-            which,
-            tag,
-            page: timeline_page.clone(),
-            // A cursor means "older than what I hold", so it extends the page; no
-            // cursor means "the newest", so it replaces.
-            append: cursor.is_some(),
+            let (which, tag) = request.key();
+            self.dispatch(Command::TimelineLoaded {
+                which,
+                tag,
+                page: timeline_page.clone(),
+                // A cursor means "older than what I hold", so it extends the page; no
+                // cursor means "the newest", so it replaces.
+                append: cursor.is_some(),
+            });
         });
         Ok(timeline_page)
+    }
+
+    /// Refreshes the newest page of a timeline and merges it into held history,
+    /// recording a [`GapToken`](nodus_state::GapToken) if disjoint.
+    pub async fn refresh_timeline_merging(
+        &self,
+        request: TimelineRequest<'_>,
+        limit: u16,
+    ) -> Result<Option<nodus_state::GapToken>, SdkError<<I as InstanceApi>::Error, D::Error>> {
+        let params = PageParams::first(limit);
+        let epoch = self.session_epoch.get();
+        let page = match &request {
+            TimelineRequest::Tag(tag) => self.instance.tag_timeline(tag, params).await,
+            TimelineRequest::Account(id) => {
+                self.instance
+                    .account_statuses(&nodus_client_core::LocalId(id.to_string()), params)
+                    .await
+            }
+            TimelineRequest::List(id) => self.instance.list_timeline(id, params).await,
+            TimelineRequest::Home => self.instance.timeline(StreamKind::User, params).await,
+            TimelineRequest::Local => self.instance.timeline(StreamKind::Local, params).await,
+            TimelineRequest::Federated => {
+                self.instance.timeline(StreamKind::Federated, params).await
+            }
+        }
+        .map_err(SdkError::Instance)?;
+        if self.session_epoch.get() != epoch {
+            return Ok(None);
+        }
+        let timeline_page = TimelinePage {
+            status_ids: page.items.iter().map(|status| status.id.clone()).collect(),
+            max_id: page.next_max_id,
+            gaps: Vec::new(),
+            fetched_at: Some(self.clock.now_unix_millis()),
+        };
+        let (which, tag) = request.key();
+        let gap = self.state.batch(|| {
+            self.upsert_entities(page.items, Vec::new());
+            let mut created = None;
+            self.state.timelines.update(|timelines| {
+                let key = (which, tag);
+                if let Some(held) = timelines.get_mut(&key) {
+                    created = held.merge_head(timeline_page);
+                } else {
+                    timelines.insert(key, timeline_page);
+                }
+            });
+            created
+        });
+        Ok(gap)
+    }
+
+    /// Fetches items inside one recorded timeline gap and stitches them back into the timeline.
+    pub async fn fill_timeline_gap(
+        &self,
+        request: TimelineRequest<'_>,
+        gap_id: u64,
+        limit: u16,
+    ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
+        let key = request.key();
+        let Some(max_id) = self.state.timelines.with(|timelines| {
+            timelines
+                .get(&key)
+                .and_then(|page| page.gaps.iter().find(|g| g.id == gap_id))
+                .map(|g| g.max_id.clone())
+        }) else {
+            return Ok(false);
+        };
+        let params = PageParams::after(&max_id, limit);
+        let epoch = self.session_epoch.get();
+        let page = match &request {
+            TimelineRequest::Tag(tag) => self.instance.tag_timeline(tag, params).await,
+            TimelineRequest::Account(id) => {
+                self.instance
+                    .account_statuses(&nodus_client_core::LocalId(id.to_string()), params)
+                    .await
+            }
+            TimelineRequest::List(id) => self.instance.list_timeline(id, params).await,
+            TimelineRequest::Home => self.instance.timeline(StreamKind::User, params).await,
+            TimelineRequest::Local => self.instance.timeline(StreamKind::Local, params).await,
+            TimelineRequest::Federated => {
+                self.instance.timeline(StreamKind::Federated, params).await
+            }
+        }
+        .map_err(SdkError::Instance)?;
+        if self.session_epoch.get() != epoch {
+            return Ok(false);
+        }
+        let status_ids: Vec<String> = page.items.iter().map(|status| status.id.clone()).collect();
+        let (which, tag) = key;
+        self.state.batch(|| {
+            self.upsert_entities(page.items, Vec::new());
+            self.dispatch(Command::TimelineGapFilled {
+                which,
+                tag,
+                gap_id,
+                status_ids,
+                next_cursor: page.next_max_id,
+            });
+        });
+        Ok(true)
     }
 
     /// Applies one streaming event to state.
@@ -863,7 +1040,31 @@ where
     pub fn apply(&self, event: &StreamEvent) -> bool {
         match event {
             StreamEvent::Update(status) | StreamEvent::StatusUpdate(status) => {
-                self.upsert_entities(vec![(**status).clone()], Vec::new());
+                let status_val = (**status).clone();
+                let is_update = matches!(event, StreamEvent::Update(_));
+                self.state.batch(|| {
+                    self.upsert_entities(vec![status_val.clone()], Vec::new());
+                    let reconciled = self.state.send_queue.with(|q| {
+                        let mut copy = q.clone();
+                        copy.reconcile_remote_echo(&status_val).map(|_| copy)
+                    });
+                    if let Some(updated) = reconciled {
+                        self.dispatch(Command::SendQueueUpdated(updated));
+                    }
+                    if is_update {
+                        let has_home = self
+                            .state
+                            .timelines
+                            .with(|t| t.contains_key(&(Timeline::Home, None)));
+                        if has_home {
+                            self.dispatch(Command::TimelineLivePrepended {
+                                which: Timeline::Home,
+                                tag: None,
+                                status_id: status_val.id,
+                            });
+                        }
+                    }
+                });
                 true
             }
             StreamEvent::Delete(id) => {
@@ -953,6 +1154,7 @@ where
             page: TimelinePage {
                 status_ids,
                 max_id: cursor,
+                gaps: Vec::new(),
                 fetched_at: Some(self.clock.now_unix_millis()),
             },
             append: false,
@@ -999,17 +1201,19 @@ where
         } else {
             PaginationState::HitEnd
         };
-        self.absorb(&items);
-        self.dispatch(Command::PageLoaded {
-            kind: kind.clone(),
-            items,
-            cursor,
-            append,
-            fetched_at: self.clock.now_unix_millis(),
-        });
-        self.dispatch(Command::PaginationChanged {
-            kind,
-            state: next_state,
+        self.state.batch(|| {
+            self.absorb(&items);
+            self.dispatch(Command::PageLoaded {
+                kind: kind.clone(),
+                items,
+                cursor,
+                append,
+                fetched_at: self.clock.now_unix_millis(),
+            });
+            self.dispatch(Command::PaginationChanged {
+                kind,
+                state: next_state,
+            });
         });
     }
 
@@ -1110,6 +1314,15 @@ where
         limit: u16,
         ttl_ms: i64,
     ) -> Result<Option<TimelinePage>, SdkError<I::Error, D::Error>> {
+        struct TimelineFlightGuard<'a> {
+            set: &'a RefCell<HashSet<(TimelineKey, Option<String>)>>,
+            key: (TimelineKey, Option<String>),
+        }
+        impl Drop for TimelineFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.set.borrow_mut().remove(&self.key);
+            }
+        }
         if cursor.is_none() {
             let fresh = self
                 .timeline_fetched_at(&request)
@@ -1130,6 +1343,18 @@ where
                 return Ok(None);
             }
         }
+        let flight_key = (request.key(), cursor.map(ToOwned::to_owned));
+        if !self
+            .in_flight_timelines
+            .borrow_mut()
+            .insert(flight_key.clone())
+        {
+            return Ok(None);
+        }
+        let _guard = TimelineFlightGuard {
+            set: &self.in_flight_timelines,
+            key: flight_key,
+        };
         let epoch = self.session_epoch.get();
         let page = self.load_timeline(request, cursor, limit).await?;
         if self.session_epoch.get() != epoch {
@@ -1551,17 +1776,19 @@ where
         } else {
             PaginationState::HitEnd
         };
-        self.absorb(&items);
-        self.dispatch(Command::PageLoaded {
-            kind: kind.clone(),
-            items,
-            cursor: next,
-            append: continued,
-            fetched_at: now,
-        });
-        self.dispatch(Command::PaginationChanged {
-            kind,
-            state: next_state,
+        self.state.batch(|| {
+            self.absorb(&items);
+            self.dispatch(Command::PageLoaded {
+                kind: kind.clone(),
+                items,
+                cursor: next,
+                append: continued,
+                fetched_at: now,
+            });
+            self.dispatch(Command::PaginationChanged {
+                kind,
+                state: next_state,
+            });
         });
         Ok(true)
     }

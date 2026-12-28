@@ -116,6 +116,34 @@ pub struct Budget {
     pub stream: StreamPhase,
 }
 
+/// Whether the device/browser currently has network connectivity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnlineState {
+    /// Connected to the network; normal scheduling applies.
+    #[default]
+    Online,
+    /// Offline; suppress automatic refreshes and reconnect storms.
+    Offline,
+}
+
+/// `base * 2^min(failures, MAX_BACKOFF_DOUBLINGS)` jittered deterministically into
+/// `75%..=125%`, capped at `cap` (inspired by `matrix-sdk` retry jitter).
+#[must_use]
+pub fn jittered_backoff(base: Duration, cap: Duration, failures: u32, seed: u64) -> Duration {
+    let raw = backoff(base, cap, failures);
+    let mut z = seed
+        .wrapping_add(u64::from(failures).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Scale in [750, 1250] permille (75%..=125%).
+    let permille = 750_u64 + (z % 501);
+    let raw_ms = u64::try_from(raw.as_millis()).unwrap_or(u64::MAX);
+    let jittered_ms = raw_ms.saturating_mul(permille) / 1_000;
+    Duration::from_millis(jittered_ms).min(cap)
+}
+
 /// Whether the streaming transport is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamPhase {

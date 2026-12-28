@@ -1954,6 +1954,7 @@ fn ensure_timeline_refetches_when_page_is_fresh_but_statuses_are_missing() {
     let stale_only_ids = TimelinePage {
         status_ids: vec!["1".to_owned(), "2".to_owned()],
         max_id: Some("2".to_owned()),
+        gaps: Vec::new(),
         fetched_at: Some(1_000),
     };
     block_on(cache.store(

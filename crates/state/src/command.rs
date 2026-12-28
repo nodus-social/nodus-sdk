@@ -101,6 +101,41 @@ pub enum Command {
         append: bool,
     },
 
+    /// Merges a fresh head page into a timeline without wiping scrolled history,
+    /// recording a [`GapToken`](crate::GapToken) if disjoint.
+    TimelineHeadMerged {
+        /// Which timeline.
+        which: Timeline,
+        /// Hashtag for [`Timeline::Tag`].
+        tag: Option<String>,
+        /// The newly fetched head page.
+        page: TimelinePage,
+    },
+
+    /// Fills one previously recorded gap inside a timeline.
+    TimelineGapFilled {
+        /// Which timeline.
+        which: Timeline,
+        /// Hashtag for [`Timeline::Tag`].
+        tag: Option<String>,
+        /// Identifier of the resolved gap.
+        gap_id: u64,
+        /// Fetched status ids.
+        status_ids: Vec<String>,
+        /// Continuation cursor if more items remain inside the gap.
+        next_cursor: Option<String>,
+    },
+
+    /// Prepends one live status id to a held timeline, ignoring duplicates.
+    TimelineLivePrepended {
+        /// Which timeline.
+        which: Timeline,
+        /// Hashtag for [`Timeline::Tag`].
+        tag: Option<String>,
+        /// Live status id.
+        status_id: String,
+    },
+
     /// Statuses arrived (page body, thread, or a `status.update` event).
     ///
     /// Upsert, never replace: a status already on screen must keep its identity so

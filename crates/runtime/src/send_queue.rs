@@ -8,11 +8,41 @@
 use nodus_client_core::InstanceApi;
 use nodus_client_core::model::LocalId;
 use nodus_persist::{CacheKey, Persistence};
-use nodus_state::{Command, Discovery, LocalEchoStatus, QueuedAction, QueuedItem, SendQueueState};
+use nodus_state::{
+    Command, Discovery, LocalEchoStatus, QueuedAction, QueuedItem, SendErrorKind, SendQueueState,
+};
 
 use crate::clock::Clock;
 use crate::error::{PersistenceError, SdkError};
 use crate::sdk::Sdk;
+
+/// Classifies a formatted error string as transient or permanent.
+#[must_use]
+pub fn classify_error_message(msg: &str) -> SendErrorKind {
+    let lower = msg.to_ascii_lowercase();
+    let permanent_markers = [
+        "400",
+        "401",
+        "403",
+        "404",
+        "413",
+        "422",
+        "unauthorized",
+        "forbidden",
+        "unprocessable",
+        "invalid",
+        "not found",
+        "bad request",
+    ];
+    if permanent_markers
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        SendErrorKind::Permanent
+    } else {
+        SendErrorKind::Transient
+    }
+}
 
 /// Outcome of one [`Sdk::flush_send_queue`] pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -75,7 +105,16 @@ where
     /// Enqueues an outgoing write action with a stable `txn_id`, updates state, and persists it.
     pub async fn enqueue_action(
         &self,
+        action: QueuedAction,
+    ) -> Result<String, SdkError<I::Error, D::Error>> {
+        self.enqueue_dependent_action(action, None).await
+    }
+
+    /// Enqueues an outgoing write action that waits until `parent_txn_id` succeeds.
+    pub async fn enqueue_dependent_action(
+        &self,
         mut action: QueuedAction,
+        parent_txn_id: Option<String>,
     ) -> Result<String, SdkError<I::Error, D::Error>> {
         let txn_id = match &mut action {
             QueuedAction::PostStatus(draft) => {
@@ -94,12 +133,54 @@ where
             action,
             created_at: self.clock.now_unix_millis(),
             status: LocalEchoStatus::Pending,
+            parent_txn_id,
+            next_retry_at: None,
+            error_kind: None,
         };
         let mut next = self.state.send_queue.get();
         next.enqueue(item);
         self.dispatch(Command::SendQueueUpdated(next.clone()));
         self.persist_send_queue(&next).await?;
         Ok(txn_id)
+    }
+
+    /// Pauses or resumes automatic send-queue flushing (e.g. on browser offline/online events).
+    pub fn set_send_queue_paused(&self, paused: bool) {
+        let mut next = self.state.send_queue.get();
+        if next.paused == paused {
+            return;
+        }
+        next.set_paused(paused);
+        self.dispatch(Command::SendQueueUpdated(next));
+    }
+
+    /// Unwedges a failed item and clears the queue's wedged/paused flags so flushing resumes.
+    pub async fn unwedge_send_queue_item(
+        &self,
+        txn_id: &str,
+    ) -> Result<bool, SdkError<I::Error, D::Error>> {
+        let mut next = self.state.send_queue.get();
+        if !next.unwedge(txn_id) {
+            return Ok(false);
+        }
+        self.dispatch(Command::SendQueueUpdated(next.clone()));
+        self.persist_send_queue(&next).await?;
+        Ok(true)
+    }
+
+    /// Aborts an item and transitively cancels every dependent action waiting on it.
+    pub async fn abort_send_queue_item(
+        &self,
+        txn_id: &str,
+    ) -> Result<Vec<String>, SdkError<I::Error, D::Error>> {
+        let mut next = self.state.send_queue.get();
+        let removed = next.abort_with_dependents(txn_id);
+        if removed.is_empty() {
+            return Ok(removed);
+        }
+        self.dispatch(Command::SendQueueUpdated(next.clone()));
+        self.persist_send_queue(&next).await?;
+        Ok(removed)
     }
 
     /// Restores queued items for the active session from persistence, resetting any
@@ -152,87 +233,129 @@ where
         Ok(true)
     }
 
-    /// Attempts to deliver all pending items FIFO, persisting progress after each item.
+    /// Executes one queued action against the instance port and updates entity state.
+    async fn execute_queued_action(
+        &self,
+        action: QueuedAction,
+        epoch: u64,
+    ) -> Result<Option<String>, String> {
+        match action {
+            QueuedAction::PostStatus(draft) => match self.instance.post_status(&draft).await {
+                Ok(status) => {
+                    let server_id = status.id.clone();
+                    if self.session_epoch.get() == epoch {
+                        self.upsert_entities(vec![status], Vec::new());
+                    }
+                    Ok(Some(server_id))
+                }
+                Err(error) => Err(format!("{error:?}")),
+            },
+            QueuedAction::DeleteStatus { id } => match self.instance.delete_status(&id).await {
+                Ok(()) => {
+                    if self.session_epoch.get() == epoch {
+                        self.dispatch(Command::StatusRemoved(id));
+                    }
+                    Ok(None)
+                }
+                Err(error) => Err(format!("{error:?}")),
+            },
+            QueuedAction::Follow { account_id, on } => {
+                let target = LocalId(account_id);
+                let res = if on {
+                    self.instance.follow(&target).await
+                } else {
+                    self.instance.unfollow(&target).await
+                };
+                res.map(|_| None).map_err(|error| format!("{error:?}"))
+            }
+        }
+    }
+
+    /// Attempts to deliver eligible queued items FIFO, persisting progress after each item.
+    ///
+    /// Guards against concurrent flush passes so a reconnect + manual retry cannot double-send.
     pub async fn flush_send_queue(&self) -> SendQueueReport {
-        let epoch = self.session_epoch.get();
+        struct FlushGuard<'a> {
+            flag: &'a core::cell::Cell<bool>,
+        }
+        impl Drop for FlushGuard<'_> {
+            fn drop(&mut self) {
+                self.flag.set(false);
+            }
+        }
+        if self.flushing_send_queue.get() {
+            return SendQueueReport {
+                sent: 0,
+                failed: 0,
+                remaining: self.state.send_queue.with(|state| state.items.len()),
+            };
+        }
         let snapshot = self.state.send_queue.get();
-        if snapshot.paused {
+        if snapshot.paused || snapshot.wedged {
             return SendQueueReport {
                 sent: 0,
                 failed: 0,
                 remaining: snapshot.items.len(),
             };
         }
+        self.flushing_send_queue.set(true);
+        let _guard = FlushGuard {
+            flag: &self.flushing_send_queue,
+        };
 
-        let pending_ids: Vec<String> = snapshot
-            .items
-            .iter()
-            .filter(|item| matches!(item.status, LocalEchoStatus::Pending))
-            .map(|item| item.txn_id.clone())
-            .collect();
-
+        let epoch = self.session_epoch.get();
         let mut report = SendQueueReport::default();
-        for txn_id in pending_ids {
+        loop {
             if self.session_epoch.get() != epoch {
                 break;
             }
-            let Some(item) = self
-                .state
-                .send_queue
-                .with(|state| state.items.iter().find(|it| it.txn_id == txn_id).cloned())
-            else {
-                continue;
+            let now_ms = self.clock.now_unix_millis();
+            let candidate = self.state.send_queue.with(|state| {
+                if state.paused || state.wedged {
+                    return None;
+                }
+                state
+                    .items
+                    .iter()
+                    .find(|item| state.is_ready(item, now_ms))
+                    .cloned()
+            });
+            let Some(item) = candidate else {
+                break;
             };
+            let txn_id = item.txn_id.clone();
             let mut sending = self.state.send_queue.get();
             sending.mark_sending(&txn_id);
             self.dispatch(Command::SendQueueUpdated(sending));
 
-            let outcome = match item.action {
-                QueuedAction::PostStatus(draft) => match self.instance.post_status(&draft).await {
-                    Ok(status) => {
-                        if self.session_epoch.get() == epoch {
-                            self.upsert_entities(vec![status], Vec::new());
-                        }
-                        Ok(())
-                    }
-                    Err(error) => Err(format!("{error:?}")),
-                },
-                QueuedAction::DeleteStatus { id } => match self.instance.delete_status(&id).await {
-                    Ok(()) => {
-                        if self.session_epoch.get() == epoch {
-                            self.dispatch(Command::StatusRemoved(id));
-                        }
-                        Ok(())
-                    }
-                    Err(error) => Err(format!("{error:?}")),
-                },
-                QueuedAction::Follow { account_id, on } => {
-                    let target = LocalId(account_id);
-                    let res = if on {
-                        self.instance.follow(&target).await
-                    } else {
-                        self.instance.unfollow(&target).await
-                    };
-                    res.map(|_| ()).map_err(|error| format!("{error:?}"))
-                }
-            };
-
+            let outcome = self.execute_queued_action(item.action, epoch).await;
             if self.session_epoch.get() != epoch {
                 break;
             }
             let mut next = self.state.send_queue.get();
+            let mut stop_loop = false;
             match outcome {
-                Ok(()) => {
+                Ok(Some(server_id)) => {
+                    next.resolve_parent(&txn_id, &server_id);
+                    report.sent += 1;
+                }
+                Ok(None) => {
                     next.remove(&txn_id);
                     report.sent += 1;
                 }
                 Err(error) => {
-                    next.mark_failed(&txn_id, error);
+                    let kind = classify_error_message(&error);
+                    next.mark_failed_classified(&txn_id, error, kind, now_ms);
                     report.failed += 1;
+                    // Back off / wedge rather than spinning on the same item in a tight loop.
+                    stop_loop = true;
                 }
             }
             self.dispatch(Command::SendQueueUpdated(next.clone()));
             let _ = self.persist_send_queue(&next).await;
+            if stop_loop {
+                break;
+            }
         }
         report.remaining = self.state.send_queue.with(|state| state.items.len());
         report
@@ -668,5 +791,129 @@ mod tests {
             *instance.posted_keys.borrow(),
             vec![Some(txn_id.clone()), Some(txn_id)]
         );
+    }
+
+    #[test]
+    fn dependent_reply_rewrites_parent_id_and_abort_cascades() {
+        let mut q = SendQueueState::default();
+        let make_post =
+            |txn: &str, text: &str, reply: Option<&str>, parent: Option<&str>| QueuedItem {
+                txn_id: txn.to_owned(),
+                action: QueuedAction::PostStatus(Draft {
+                    text: text.to_owned(),
+                    visibility: Visibility::Public,
+                    in_reply_to_id: reply.map(ToOwned::to_owned),
+                    idempotency_key: Some(txn.to_owned()),
+                    media_ids: Vec::new(),
+                    spoiler_text: String::new(),
+                    sensitive: false,
+                    poll: None,
+                    language: None,
+                }),
+                created_at: 10,
+                status: LocalEchoStatus::Pending,
+                parent_txn_id: parent.map(ToOwned::to_owned),
+                next_retry_at: None,
+                error_kind: None,
+            };
+
+        q.enqueue(make_post("p1", "root", None, None));
+        q.enqueue(make_post("p2", "child", Some("p1"), Some("p1")));
+        q.enqueue(make_post("p3", "grandchild", Some("p2"), Some("p2")));
+        assert!(q.is_ready(&q.items[0], 10));
+        assert!(!q.is_ready(&q.items[1], 10));
+
+        q.resolve_parent("p1", "srv-1");
+        assert_eq!(q.items.len(), 2);
+        assert!(q.is_ready(&q.items[0], 10));
+        match &q.items[0].action {
+            QueuedAction::PostStatus(draft) => {
+                assert_eq!(draft.in_reply_to_id.as_deref(), Some("srv-1"));
+            }
+            _ => panic!("expected post"),
+        }
+
+        let removed = q.abort_with_dependents("p2");
+        assert_eq!(removed, vec!["p2", "p3"]);
+        assert_eq!(q.items, Vec::<QueuedItem>::new());
+    }
+
+    #[test]
+    fn transient_backoff_permanent_wedge_and_remote_echo_reconcile() {
+        let mut q = SendQueueState::default();
+        q.enqueue(QueuedItem {
+            txn_id: "local-1".to_owned(),
+            action: QueuedAction::PostStatus(Draft {
+                text: "echo me".to_owned(),
+                visibility: Visibility::Public,
+                in_reply_to_id: None,
+                idempotency_key: Some("local-1".to_owned()),
+                media_ids: Vec::new(),
+                spoiler_text: String::new(),
+                sensitive: false,
+                poll: None,
+                language: None,
+            }),
+            created_at: 100,
+            status: LocalEchoStatus::Pending,
+            parent_txn_id: None,
+            next_retry_at: None,
+            error_kind: None,
+        });
+
+        assert_eq!(
+            classify_error_message("HTTP 503 service unavailable"),
+            SendErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_message("HTTP 422 unprocessable entity"),
+            SendErrorKind::Permanent
+        );
+
+        q.mark_failed_classified("local-1", "503".to_owned(), SendErrorKind::Transient, 1_000);
+        assert!(!q.wedged);
+        assert!(!q.is_ready(&q.items[0], 2_500));
+        assert!(q.is_ready(&q.items[0], 3_000));
+
+        q.mark_failed_classified("local-1", "422".to_owned(), SendErrorKind::Permanent, 3_000);
+        assert!(q.wedged);
+        assert!(q.unwedge("local-1"));
+        assert!(!q.wedged);
+
+        q.mark_sending("local-1");
+        let remote = Status {
+            id: "srv-echo".to_owned(),
+            created_at: "2026-12-28T00:00:00Z".to_owned(),
+            content: "echo me".to_owned(),
+            visibility: Visibility::Public,
+            account: account(),
+            favourites_count: 0,
+            reblogs_count: 0,
+            replies_count: 0,
+            favourited: false,
+            reblogged: false,
+            bookmarked: false,
+            reblog: None,
+            quote: None,
+            in_reply_to_id: None,
+            emojis: Vec::new(),
+            url: None,
+            sensitive: false,
+            spoiler_text: String::new(),
+            language: None,
+            content_format: None,
+            content_source: None,
+            media_attachments: Vec::new(),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            poll: None,
+            edited_at: None,
+            pinned: None,
+            card: None,
+            reactions: Vec::new(),
+            viewer_reaction: None,
+        };
+        assert_eq!(q.reconcile_remote_echo(&remote).as_deref(), Some("local-1"));
+        assert_eq!(q.items, Vec::<QueuedItem>::new());
     }
 }

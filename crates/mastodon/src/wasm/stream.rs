@@ -2,7 +2,7 @@
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{BinaryType, MessageEvent, WebSocket};
+use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 
 use crate::api::Streaming;
 use crate::model::StreamKind;
@@ -48,14 +48,44 @@ impl RestInstance<GlooTransport> {
                 let _ = sink.call1(&JsValue::NULL, &JsValue::from_str(&text));
             }
         });
+        let for_open = shared.clone();
+        let on_open = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+            if let Some(cb) = for_open.0.borrow().lifecycle.clone() {
+                let _ = cb.call1(&JsValue::NULL, &JsValue::from_str("connected"));
+            }
+        });
+        let for_close = shared.clone();
+        let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |_: CloseEvent| {
+            if let Some(cb) = for_close.0.borrow().lifecycle.clone() {
+                let _ = cb.call1(&JsValue::NULL, &JsValue::from_str("disconnected"));
+            }
+        });
+        let for_error = shared.clone();
+        let on_error = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+            if let Some(cb) = for_error.0.borrow().lifecycle.clone() {
+                let _ = cb.call1(&JsValue::NULL, &JsValue::from_str("error"));
+            }
+        });
         let stream = ActiveStream {
             kind,
             socket,
             on_message,
+            on_open,
+            on_close,
+            on_error,
         };
         stream
             .socket
             .set_onmessage(Some(stream.on_message.as_ref().unchecked_ref()));
+        stream
+            .socket
+            .set_onopen(Some(stream.on_open.as_ref().unchecked_ref()));
+        stream
+            .socket
+            .set_onclose(Some(stream.on_close.as_ref().unchecked_ref()));
+        stream
+            .socket
+            .set_onerror(Some(stream.on_error.as_ref().unchecked_ref()));
         let pruned: Vec<ActiveStream> = {
             let mut state = shared.0.borrow_mut();
             let mut keep = Vec::with_capacity(state.streams.len() + 1);

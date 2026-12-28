@@ -28,6 +28,8 @@ struct Inner<T> {
     value: RefCell<T>,
     subscribers: RefCell<Vec<(SubscriptionId, Callback)>>,
     next_subscription: Cell<SubscriptionId>,
+    defer_depth: Cell<u32>,
+    dirty: Cell<bool>,
 }
 
 impl<T> Clone for Handle<T> {
@@ -47,6 +49,8 @@ impl<T> Handle<T> {
                 value: RefCell::new(initial),
                 subscribers: RefCell::new(Vec::new()),
                 next_subscription: Cell::new(0),
+                defer_depth: Cell::new(0),
+                dirty: Cell::new(false),
             }),
         }
     }
@@ -77,7 +81,36 @@ impl<T> Handle<T> {
         }
     }
 
+    /// Coalesces notifications produced inside `f` into at most one callback pass.
+    pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct BatchGuard<'a, T> {
+            handle: &'a Handle<T>,
+        }
+        impl<T> Drop for BatchGuard<'_, T> {
+            fn drop(&mut self) {
+                let depth = self.handle.inner.defer_depth.get().saturating_sub(1);
+                self.handle.inner.defer_depth.set(depth);
+                if depth == 0 && self.handle.inner.dirty.replace(false) {
+                    self.handle.notify_now();
+                }
+            }
+        }
+        self.inner
+            .defer_depth
+            .set(self.inner.defer_depth.get().saturating_add(1));
+        let _guard = BatchGuard { handle: self };
+        f()
+    }
+
     fn notify(&self) {
+        if self.inner.defer_depth.get() > 0 {
+            self.inner.dirty.set(true);
+            return;
+        }
+        self.notify_now();
+    }
+
+    fn notify_now(&self) {
         // Collect first: a callback may itself subscribe or unsubscribe.
         let callbacks: Vec<Callback> = self
             .inner
@@ -107,6 +140,22 @@ impl<T: Clone> Handle<T> {
     pub fn set(&self, value: T) {
         *self.inner.value.borrow_mut() = value;
         self.notify();
+    }
+
+    /// Replaces the value and notifies subscribers only if it differs from the current value.
+    pub fn set_if_changed(&self, value: T) -> bool
+    where
+        T: PartialEq,
+    {
+        {
+            let mut slot = self.inner.value.borrow_mut();
+            if *slot == value {
+                return false;
+            }
+            *slot = value;
+        }
+        self.notify();
+        true
     }
 
     /// Mutates the value in place and notifies subscribers.
@@ -292,5 +341,25 @@ mod tests {
                 vec![VectorDiff::Append(vec![20])],
             ]
         );
+    }
+
+    #[test]
+    fn batch_coalesces_notifications_and_set_if_changed_skips_equal() {
+        let handle = Handle::new(1_u32);
+        let calls = Rc::new(Cell::new(0_u32));
+        let counted = Rc::clone(&calls);
+        let _sub = handle.subscribe(move || counted.set(counted.get() + 1));
+
+        assert!(!handle.set_if_changed(1));
+        assert_eq!(calls.get(), 0);
+
+        handle.batch(|| {
+            handle.set(2);
+            handle.set(3);
+            handle.update(|v| *v += 1);
+            assert_eq!(calls.get(), 0);
+        });
+        assert_eq!(handle.get(), 4);
+        assert_eq!(calls.get(), 1);
     }
 }

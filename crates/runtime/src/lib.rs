@@ -28,12 +28,14 @@ pub mod scheduler;
 pub mod sdk;
 pub mod send_queue;
 pub mod shell;
+pub mod sync_service;
 
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use driver::Driver;
 pub use error::SdkError;
 pub use reads::{Answer, Headless, Reads, Want};
-pub use scheduler::{Budget, Plan, Scheduler, StreamPhase};
-pub use sdk::{Drive, Sdk};
+pub use scheduler::{Budget, OnlineState, Plan, Scheduler, StreamPhase, jittered_backoff};
+pub use sdk::{Drive, Sdk, WeakSdk};
 pub use send_queue::SendQueueReport;
 pub use shell::{ShellSdk, Unavailable, UnavailableBackend, shell_sdk};
+pub use sync_service::{SyncService, SyncServiceState, SyncTick};

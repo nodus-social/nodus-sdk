@@ -20,13 +20,17 @@ use std::time::Duration;
 
 use web_time::Instant;
 
-use crate::scheduler::{Budget, Plan, Scheduler, StreamPhase};
+use crate::scheduler::{
+    Budget, OnlineState, Plan, RETRY_BASE, RETRY_CAP, Scheduler, StreamPhase, jittered_backoff,
+};
 
 /// Holds the fetch budget across ticks and turns it into a plan and a wake-up.
 #[derive(Debug, Clone, Copy)]
 pub struct Driver {
     scheduler: Scheduler,
     budget: Budget,
+    online: OnlineState,
+    jitter_seed: u64,
 }
 
 impl Driver {
@@ -42,7 +46,27 @@ impl Driver {
                 failures: 0,
                 stream: StreamPhase::Idle,
             },
+            online: OnlineState::Online,
+            jitter_seed: 0,
         }
+    }
+
+    /// Configures a deterministic seed for jittered retry delays.
+    #[must_use]
+    pub const fn with_jitter_seed(mut self, seed: u64) -> Self {
+        self.jitter_seed = seed;
+        self
+    }
+
+    /// Current connectivity state.
+    #[must_use]
+    pub const fn online(&self) -> OnlineState {
+        self.online
+    }
+
+    /// Updates connectivity state; while offline, background planning pauses.
+    pub fn set_online(&mut self, online: OnlineState) {
+        self.online = online;
     }
 
     /// The budget as it currently stands, for logging and for tests.
@@ -54,6 +78,14 @@ impl Driver {
     /// What should happen at `now`.
     #[must_use]
     pub fn plan(&self, now: Instant) -> Plan {
+        if self.online == OnlineState::Offline {
+            return Plan {
+                load_timeline: false,
+                refresh_feed: false,
+                retry_in: None,
+                reconnect_in: None,
+            };
+        }
         self.scheduler.plan(now, &self.budget)
     }
 
@@ -124,17 +156,30 @@ impl Driver {
     #[must_use]
     pub fn next_wake(&self, now: Instant) -> Option<Duration> {
         let plan = self.plan(now);
+        if self.online == OnlineState::Offline {
+            return None;
+        }
         if plan.load_timeline || plan.refresh_feed {
             return Some(Duration::ZERO);
         }
         let retry_in = plan.retry_in.map(|retry| {
+            let effective = if self.jitter_seed != 0 && self.budget.failures > 0 {
+                jittered_backoff(
+                    RETRY_BASE,
+                    RETRY_CAP,
+                    self.budget.failures,
+                    self.jitter_seed,
+                )
+            } else {
+                retry
+            };
             match self
                 .budget
                 .last_attempt
                 .and_then(|at| now.checked_duration_since(at))
             {
-                Some(elapsed) if elapsed < retry => retry.saturating_sub(elapsed),
-                _ => retry,
+                Some(elapsed) if elapsed < effective => effective.saturating_sub(elapsed),
+                _ => effective,
             }
         });
         match (retry_in, plan.reconnect_in) {

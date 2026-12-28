@@ -25,17 +25,22 @@ pub use nodus_client_core::model::{
     FollowListFilter, FollowListQuery, FollowListSort, FollowListView, ProfilePostFilter,
     ProfilePostQuery, ProfilePostSort, ProfilePostsView,
 };
-pub use nodus_persist::{CacheKey, MemoryPersistence, Persistence, PersistenceError};
+pub use nodus_persist::{
+    CacheEnvelope, CacheKey, MemoryPersistence, Persistence, PersistenceError, VersionedPersistence,
+};
 pub use nodus_runtime::{
-    Answer, Budget, Clock, Drive, Driver, FixedClock, Headless, Plan, Reads, Scheduler, Sdk,
-    SdkError, SendQueueReport, ShellSdk, StreamPhase, SystemClock, Unavailable, UnavailableBackend,
-    Want, shell_sdk,
+    Answer, Budget, Clock, Drive, Driver, FixedClock, Headless, OnlineState, Plan, Reads,
+    Scheduler, Sdk, SdkError, SendQueueReport, ShellSdk, StreamPhase, SyncService,
+    SyncServiceState, SyncTick, SystemClock, Unavailable, UnavailableBackend, Want, WeakSdk,
+    jittered_backoff, shell_sdk,
 };
 pub use nodus_state::{
-    AppState, CacheLimits, CacheStats, Command, Degraded, Discovery, DwellTracker, FeedState,
-    Handle, LocalEchoStatus, LruIndex, MAX_DWELL_MS, MAX_EVENTS_PER_BATCH, PaginationState,
-    PostFeedState, QueuedAction, QueuedItem, SendQueueState, Session, StreamState, Subscription,
-    SyncConsent, Timeline, TimelineKey, TimelinePage, TimelineRequest, VectorDiff, diff_slices,
+    AppState, CacheLimits, CacheStats, Chunk, Command, Degraded, Discovery, DwellTracker,
+    FeedState, GapToken, Handle, LinkedChunk, LocalEchoStatus, LruIndex, MAX_DWELL_MS,
+    MAX_EVENTS_PER_BATCH, MAX_TRANSIENT_RETRIES, PaginationState, PostFeedState, QueuedAction,
+    QueuedItem, SendErrorKind, SendQueueState, Session, StreamState, Subscription, SyncConsent,
+    SyncIndicator, SyncIndicatorConfig, SyncIndicatorState, Timeline, TimelineKey, TimelinePage,
+    TimelineRequest, VectorDiff, diff_slices,
 };
 
 pub use nodus_protocol::{

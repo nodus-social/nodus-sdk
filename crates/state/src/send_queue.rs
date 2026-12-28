@@ -7,6 +7,24 @@
 use nodus_client_core::model::{Account, Draft, Status};
 use serde::{Deserialize, Serialize};
 
+/// Maximum automatic retries for transient failures before wedging the item.
+pub const MAX_TRANSIENT_RETRIES: u32 = 5;
+
+/// Initial exponential backoff delay for transient send-queue retries (ms).
+const RETRY_BASE_MS: i64 = 2_000;
+
+/// Maximum exponential backoff delay for transient send-queue retries (ms).
+const RETRY_CAP_MS: i64 = 60_000;
+
+/// Classifies a send failure as retryable or terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SendErrorKind {
+    /// Network blip, timeout, 429, or 5xx — eligible for exponential backoff retries.
+    Transient,
+    /// Permanent validation/auth/not-found error — wedges the queue until unwedged or aborted.
+    Permanent,
+}
+
 /// One queued write operation waiting to be delivered to the instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedAction {
@@ -54,6 +72,15 @@ pub struct QueuedItem {
     pub created_at: i64,
     /// Current delivery state.
     pub status: LocalEchoStatus,
+    /// Parent transaction id that must succeed before this item can be sent.
+    #[serde(default)]
+    pub parent_txn_id: Option<String>,
+    /// Earliest Unix millisecond timestamp when a transient failure may retry.
+    #[serde(default)]
+    pub next_retry_at: Option<i64>,
+    /// Classification of the most recent failure, if any.
+    #[serde(default)]
+    pub error_kind: Option<SendErrorKind>,
 }
 
 /// Observable state of the account's outgoing send queue.
@@ -63,6 +90,9 @@ pub struct SendQueueState {
     pub items: Vec<QueuedItem>,
     /// True when automatic flushing is paused (e.g. offline mode).
     pub paused: bool,
+    /// True when an item encountered a permanent error or exhausted retries, blocking FIFO flush.
+    #[serde(default)]
+    pub wedged: bool,
 }
 
 impl SendQueueState {
@@ -78,28 +108,157 @@ impl SendQueueState {
     pub fn mark_sending(&mut self, txn_id: &str) {
         if let Some(item) = self.items.iter_mut().find(|held| held.txn_id == txn_id) {
             item.status = LocalEchoStatus::Sending;
+            item.next_retry_at = None;
         }
     }
 
     /// Marks `txn_id` as failed, incrementing its retry counter.
     pub fn mark_failed(&mut self, txn_id: &str, error: String) {
+        self.mark_failed_classified(txn_id, error, SendErrorKind::Transient, 0);
+    }
+
+    /// Marks `txn_id` as failed with error classification and exponential backoff / wedging.
+    pub fn mark_failed_classified(
+        &mut self,
+        txn_id: &str,
+        error: String,
+        kind: SendErrorKind,
+        now_ms: i64,
+    ) {
         if let Some(item) = self.items.iter_mut().find(|held| held.txn_id == txn_id) {
             let retries = match &item.status {
                 LocalEchoStatus::Failed { retries, .. } => retries.saturating_add(1),
                 LocalEchoStatus::Pending | LocalEchoStatus::Sending => 1,
             };
             item.status = LocalEchoStatus::Failed { error, retries };
+            item.error_kind = Some(kind);
+            if kind == SendErrorKind::Transient && retries <= MAX_TRANSIENT_RETRIES {
+                let shift = retries.saturating_sub(1).min(6);
+                let delay = RETRY_BASE_MS
+                    .saturating_mul(1_i64 << shift)
+                    .min(RETRY_CAP_MS);
+                item.next_retry_at = Some(now_ms.saturating_add(delay));
+            } else {
+                item.next_retry_at = None;
+                self.wedged = true;
+            }
         }
+    }
+
+    /// Whether `item` is eligible to be sent at `now_ms`.
+    #[must_use]
+    pub fn is_ready(&self, item: &QueuedItem, now_ms: i64) -> bool {
+        if item.parent_txn_id.is_some() {
+            return false;
+        }
+        match item.status {
+            LocalEchoStatus::Pending => true,
+            LocalEchoStatus::Failed { retries, .. } => {
+                item.error_kind == Some(SendErrorKind::Transient)
+                    && retries <= MAX_TRANSIENT_RETRIES
+                    && item.next_retry_at.is_none_or(|at| now_ms >= at)
+            }
+            LocalEchoStatus::Sending => false,
+        }
+    }
+
+    /// Marks a successful parent transaction as resolved, rewriting dependent actions to use
+    /// `server_status_id` and unlocking them for immediate delivery.
+    pub fn resolve_parent(&mut self, parent_txn_id: &str, server_status_id: &str) {
+        self.items.retain(|held| held.txn_id != parent_txn_id);
+        for item in &mut self.items {
+            if item.parent_txn_id.as_deref() == Some(parent_txn_id) {
+                item.parent_txn_id = None;
+                match &mut item.action {
+                    QueuedAction::PostStatus(draft) => {
+                        if draft.in_reply_to_id.as_deref() == Some(parent_txn_id) {
+                            draft.in_reply_to_id = Some(server_status_id.to_owned());
+                        }
+                    }
+                    QueuedAction::DeleteStatus { id } if id == parent_txn_id => {
+                        server_status_id.clone_into(id);
+                    }
+                    QueuedAction::DeleteStatus { .. } | QueuedAction::Follow { .. } => {}
+                }
+            }
+        }
+        self.recompute_wedged();
+    }
+
+    /// Transitively removes `txn_id` and every dependent item waiting on it.
+    pub fn abort_with_dependents(&mut self, txn_id: &str) -> Vec<String> {
+        let mut doomed = vec![txn_id.to_owned()];
+        let mut idx = 0usize;
+        while idx < doomed.len() {
+            let parent = doomed[idx].clone();
+            idx += 1;
+            for item in &self.items {
+                if item.parent_txn_id.as_deref() == Some(parent.as_str())
+                    && !doomed.iter().any(|d| d == &item.txn_id)
+                {
+                    doomed.push(item.txn_id.clone());
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        self.items.retain(|item| {
+            if doomed.iter().any(|d| d == &item.txn_id) {
+                removed.push(item.txn_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.recompute_wedged();
+        removed
+    }
+
+    /// Clears a wedged item so the queue can resume flushing.
+    pub fn unwedge(&mut self, txn_id: &str) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|held| held.txn_id == txn_id) {
+            item.status = LocalEchoStatus::Pending;
+            item.next_retry_at = None;
+            item.error_kind = None;
+            self.paused = false;
+            self.recompute_wedged();
+            return true;
+        }
+        false
+    }
+
+    /// Pauses or resumes automatic queue flushing.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Reconciles an incoming remote status against an in-flight/pending local echo.
+    pub fn reconcile_remote_echo(&mut self, status: &Status) -> Option<String> {
+        let matched = self.items.iter().find_map(|item| {
+            let QueuedAction::PostStatus(draft) = &item.action else {
+                return None;
+            };
+            let id_match = item.txn_id == status.id;
+            let content_match = matches!(item.status, LocalEchoStatus::Sending)
+                && draft.text.trim() == status.content.trim()
+                && draft.in_reply_to_id == status.in_reply_to_id;
+            (id_match || content_match).then(|| item.txn_id.clone())
+        })?;
+        self.resolve_parent(&matched, &status.id);
+        Some(matched)
+    }
+
+    fn recompute_wedged(&mut self) {
+        self.wedged = self.items.iter().any(|item| match item.status {
+            LocalEchoStatus::Failed { retries, .. } => {
+                item.error_kind == Some(SendErrorKind::Permanent) || retries > MAX_TRANSIENT_RETRIES
+            }
+            LocalEchoStatus::Pending | LocalEchoStatus::Sending => false,
+        });
     }
 
     /// Resets a failed item back to [`LocalEchoStatus::Pending`] so the next flush sends it.
     pub fn retry(&mut self, txn_id: &str) -> bool {
-        if let Some(item) = self.items.iter_mut().find(|held| held.txn_id == txn_id) {
-            item.status = LocalEchoStatus::Pending;
-            self.paused = false;
-            return true;
-        }
-        false
+        self.unwedge(txn_id)
     }
 
     /// Resets any items left in [`LocalEchoStatus::Sending`] after a crash or reload.
@@ -115,6 +274,7 @@ impl SendQueueState {
     pub fn remove(&mut self, txn_id: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|held| held.txn_id != txn_id);
+        self.recompute_wedged();
         self.items.len() != before
     }
 
@@ -233,6 +393,9 @@ mod tests {
             action: QueuedAction::PostStatus(draft),
             created_at: 42,
             status: LocalEchoStatus::Pending,
+            parent_txn_id: None,
+            next_retry_at: None,
+            error_kind: None,
         });
         assert_eq!(q.pending_count(), 1);
         assert_eq!(q.local_echoes(&author())[0].id, "txn-1");

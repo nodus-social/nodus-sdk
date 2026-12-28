@@ -11,6 +11,8 @@
 
 pub mod error;
 pub mod persistence;
+pub mod versioned;
 
 pub use error::PersistenceError;
 pub use persistence::{CacheKey, MemoryPersistence, Persistence};
+pub use versioned::{CacheEnvelope, VersionedPersistence};

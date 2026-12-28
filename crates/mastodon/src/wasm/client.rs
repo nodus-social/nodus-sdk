@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gloo_net::http::{Headers, Request};
 use wasm_bindgen::closure::Closure;
-use web_sys::{MessageEvent, WebSocket};
+use web_sys::{CloseEvent, Event, MessageEvent, WebSocket};
 
 use crate::model::StreamKind;
 use crate::rest::{HttpRequest, HttpResponse, Method, RestInstance, Transport};
@@ -32,26 +32,34 @@ pub(super) struct Shared(pub(super) Rc<RefCell<SharedState>>);
 pub(super) struct SharedState {
     /// Where raw stream frames go, once the host has registered a callback.
     pub(super) sink: Option<js_sys::Function>,
+    /// Where stream lifecycle transitions (`"connected"`, `"disconnected"`, `"error"`) go.
+    pub(super) lifecycle: Option<js_sys::Function>,
     /// Sockets this transport keeps open.
     pub(super) streams: Vec<ActiveStream>,
 }
 
-/// One open stream socket plus the handler attached to it.
+/// One open stream socket plus the handlers attached to it.
 ///
-/// The closure is owned here instead of `forget`-ten, so dropping the transport
-/// drops the socket and its handler together rather than leaking the callback
+/// The closures are owned here instead of `forget`-ten, so dropping the transport
+/// drops the socket and its handlers together rather than leaking callbacks
 /// for the lifetime of the page.
 pub(super) struct ActiveStream {
     pub(super) kind: StreamKind,
     pub(super) socket: WebSocket,
     pub(super) on_message: Closure<dyn FnMut(MessageEvent)>,
+    pub(super) on_open: Closure<dyn FnMut(Event)>,
+    pub(super) on_close: Closure<dyn FnMut(CloseEvent)>,
+    pub(super) on_error: Closure<dyn FnMut(Event)>,
 }
 
 impl Drop for ActiveStream {
     fn drop(&mut self) {
-        // Detach the JS callback before closing/dropping `on_message`, so a
-        // queued or synchronous message cannot invoke a dropped Rust closure.
+        // Detach every JS callback before closing/dropping closures, so a
+        // queued or synchronous event cannot invoke a dropped Rust closure.
         self.socket.set_onmessage(None);
+        self.socket.set_onopen(None);
+        self.socket.set_onclose(None);
+        self.socket.set_onerror(None);
         let _ = self.socket.close();
     }
 }
@@ -152,6 +160,14 @@ impl RestInstance<GlooTransport> {
     #[must_use]
     pub fn with_stream_sink(self, callback: js_sys::Function) -> Self {
         self.transport().shared.0.borrow_mut().sink = Some(callback);
+        self
+    }
+
+    /// Registers a callback receiving stream lifecycle strings:
+    /// `"connected"`, `"disconnected"`, or `"error"`.
+    #[must_use]
+    pub fn with_stream_lifecycle(self, callback: js_sys::Function) -> Self {
+        self.transport().shared.0.borrow_mut().lifecycle = Some(callback);
         self
     }
 }
