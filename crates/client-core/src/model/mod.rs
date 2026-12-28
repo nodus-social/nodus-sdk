@@ -396,6 +396,68 @@ pub struct ReactionCount {
     pub count: u64,
 }
 
+/// A place attached to a status.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    /// Human-readable place name.
+    #[serde(default)]
+    pub name: String,
+    /// Latitude in decimal degrees, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latitude: Option<f64>,
+    /// Longitude in decimal degrees, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longitude: Option<f64>,
+    /// Link to the place or a map, when the instance provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// How the viewer answered an event invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attendance {
+    /// The viewer will attend.
+    WillAttend,
+    /// The viewer might attend.
+    MightAttend,
+    /// The viewer will not attend.
+    WillNotAttend,
+}
+
+/// Event metadata attached to a status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusEvent {
+    /// When the event starts, RFC 3339.
+    #[serde(default)]
+    pub start_time: String,
+    /// When the event ends, RFC 3339, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
+    /// How many accounts answered that they will attend.
+    #[serde(default)]
+    pub will_attend: u64,
+    /// How many accounts answered that they might attend.
+    #[serde(default)]
+    pub might_attend: u64,
+    /// How many accounts answered that they will not attend.
+    #[serde(default)]
+    pub will_not_attend: u64,
+    /// The viewer's answer, when signed in and answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_attendance: Option<Attendance>,
+}
+
+/// An event being composed, before the instance counts attendance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventDraft {
+    /// When the event starts, RFC 3339.
+    pub start_time: String,
+    /// When the event ends, RFC 3339, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
+}
+
 /// A status (post).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // The flags are the wire's, not ours: Mastodon sends five independent booleans about
@@ -511,6 +573,19 @@ pub struct Post {
     /// the viewer has not reacted to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_reaction: Option<String>,
+    /// Place metadata attached to this status, when it has one.
+    ///
+    /// Nodus sends `place: null` or omits the member when there is none; both decode to
+    /// `None`, and an absent place is skipped when serialising so a plain status invents
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+    /// Event metadata attached to this status, when it has one.
+    ///
+    /// Same wire rules as [`Self::place`]: absent or `null` decodes to `None` and an
+    /// absent event is skipped when serialising.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<StatusEvent>,
 }
 
 /// Mastodon's name for a [`Post`].
@@ -675,7 +750,7 @@ pub struct AuthSession {
 }
 
 /// A status being composed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     /// Plain-text body; the transport converts to HTML or plain per instance.
     pub text: String,
@@ -700,6 +775,12 @@ pub struct Draft {
     /// posts are not in the instance's default language — without it every post inherits
     /// the server's guess and the language filter hides them from the people who want them.
     pub language: Option<String>,
+    /// Place metadata to attach, when the post names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+    /// Event metadata to attach, when the post plans one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventDraft>,
 }
 
 /// A language an instance publishes in.
@@ -770,6 +851,8 @@ impl Draft {
             sensitive: false,
             poll: None,
             language: None,
+            place: None,
+            event: None,
         }
     }
 
@@ -1331,5 +1414,101 @@ mod tests {
         }"#;
         let status: Status = serde_json::from_str(missing).expect("valid status");
         assert_eq!(status.quote, None);
+    }
+
+    #[test]
+    fn a_status_decodes_place_and_event_metadata() {
+        let json = r#"{
+            "id": "130",
+            "created_at": "2026-11-08T12:00:00.000Z",
+            "content": "<p>see you there</p>",
+            "visibility": "public",
+            "account": {"id": "1", "acct": "alice"},
+            "place": {
+                "name": "Rust Camp",
+                "latitude": 59.91,
+                "longitude": 10.75,
+                "url": "https://example.test/rust-camp"
+            },
+            "event": {
+                "start_time": "2026-12-01T18:00:00.000Z",
+                "end_time": "2026-12-01T21:00:00.000Z",
+                "will_attend": 12,
+                "might_attend": 3,
+                "will_not_attend": 1,
+                "viewer_attendance": "might_attend"
+            }
+        }"#;
+
+        let status: Status = serde_json::from_str(json).expect("place and event decode");
+        let place = status.place.clone().expect("place");
+        assert_eq!(place.name, "Rust Camp");
+        assert_eq!(place.latitude, Some(59.91));
+        assert_eq!(place.longitude, Some(10.75));
+        assert_eq!(place.url.as_deref(), Some("https://example.test/rust-camp"));
+
+        let event = status.event.clone().expect("event");
+        assert_eq!(event.start_time, "2026-12-01T18:00:00.000Z");
+        assert_eq!(event.end_time.as_deref(), Some("2026-12-01T21:00:00.000Z"));
+        assert_eq!(event.will_attend, 12);
+        assert_eq!(event.might_attend, 3);
+        assert_eq!(event.will_not_attend, 1);
+        assert_eq!(event.viewer_attendance, Some(Attendance::MightAttend));
+
+        let encoded = serde_json::to_value(&status).expect("serialisable status");
+        assert_eq!(encoded["place"]["name"], "Rust Camp");
+        assert_eq!(encoded["place"]["latitude"], 59.91);
+        assert_eq!(encoded["event"]["start_time"], "2026-12-01T18:00:00.000Z");
+        assert_eq!(encoded["event"]["viewer_attendance"], "might_attend");
+        let decoded: Status = serde_json::from_value(encoded).expect("round trip");
+        assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn a_status_without_place_or_event_omits_them_when_serialised() {
+        let status: Status = serde_json::from_str(
+            r#"{
+                "id": "131",
+                "created_at": "2026-11-08T12:00:00.000Z",
+                "visibility": "public",
+                "account": {"id": "1", "acct": "alice"},
+                "place": null,
+                "event": null
+            }"#,
+        )
+        .expect("null place and event decode");
+        assert_eq!(status.place, None);
+        assert_eq!(status.event, None);
+
+        let encoded = serde_json::to_value(&status).expect("serialisable status");
+        assert!(encoded.get("place").is_none(), "{encoded}");
+        assert!(encoded.get("event").is_none(), "{encoded}");
+    }
+
+    #[test]
+    fn attendance_uses_snake_case_wire_names() {
+        let cases = [
+            (Attendance::WillAttend, "\"will_attend\""),
+            (Attendance::MightAttend, "\"might_attend\""),
+            (Attendance::WillNotAttend, "\"will_not_attend\""),
+        ];
+        for (value, wire) in cases {
+            let encoded = serde_json::to_string(&value).expect("serialisable attendance");
+            assert_eq!(encoded, wire);
+            let decoded: Attendance = serde_json::from_str(wire).expect("decode attendance");
+            assert_eq!(decoded, value);
+        }
+    }
+
+    #[test]
+    fn place_omits_unset_coordinates_and_url() {
+        let place = Place {
+            name: "Rust Camp".to_owned(),
+            latitude: None,
+            longitude: None,
+            url: None,
+        };
+        let encoded = serde_json::to_value(&place).expect("serialisable place");
+        assert_eq!(encoded, serde_json::json!({ "name": "Rust Camp" }));
     }
 }

@@ -4,7 +4,7 @@
 //! the draft's `idempotency_key`), persist across reloads via `CacheKey::SendQueue`, and
 //! expose optimistic local-echo `Status` records so UIs render them immediately.
 
-use nodus_client_core::model::{Account, Draft, Status};
+use nodus_client_core::model::{Account, Draft, Status, StatusEvent};
 use serde::{Deserialize, Serialize};
 
 /// Maximum automatic retries for transient failures before wedging the item.
@@ -26,7 +26,11 @@ pub enum SendErrorKind {
 }
 
 /// One queued write operation waiting to be delivered to the instance.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a queued post owns its full draft; boxing it would only move the allocation to deserialization"
+)]
 pub enum QueuedAction {
     /// Publish a new status or reply.
     PostStatus(Draft),
@@ -62,7 +66,7 @@ pub enum LocalEchoStatus {
 }
 
 /// One item stored in the persistent send queue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedItem {
     /// Client-generated transaction id (also used as `Idempotency-Key` for posts).
     pub txn_id: String,
@@ -84,7 +88,7 @@ pub struct QueuedItem {
 }
 
 /// Observable state of the account's outgoing send queue.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SendQueueState {
     /// Queued items in FIFO order.
     pub items: Vec<QueuedItem>,
@@ -336,6 +340,15 @@ impl SendQueueState {
                     card: None,
                     reactions: Vec::new(),
                     viewer_reaction: None,
+                    place: draft.place.clone(),
+                    event: draft.event.as_ref().map(|event| StatusEvent {
+                        start_time: event.start_time.clone(),
+                        end_time: event.end_time.clone(),
+                        will_attend: 0,
+                        might_attend: 0,
+                        will_not_attend: 0,
+                        viewer_attendance: None,
+                    }),
                 })
             })
             .collect()
@@ -393,6 +406,8 @@ mod tests {
             sensitive: false,
             poll: None,
             language: Some("en".to_owned()),
+            place: None,
+            event: None,
         };
         q.enqueue(QueuedItem {
             txn_id: "txn-1".to_owned(),

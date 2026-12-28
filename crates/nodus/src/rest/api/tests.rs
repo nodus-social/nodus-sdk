@@ -11,9 +11,9 @@ use crate::actions::{
 };
 use crate::api::InstanceApi;
 use crate::model::{
-    Draft, FilterAction, FilterContext, FilterDraft, FilterV1Draft, LocalId, MarkerTimeline,
-    MarkerUpdate, MigrationRefusal, PollDraft, PreferenceRefusal, Preferences, PreferencesPatch,
-    ProfileField, ProfileImage, ProfileUpdate, Visibility,
+    Attendance, Draft, EventDraft, FilterAction, FilterContext, FilterDraft, FilterV1Draft,
+    LocalId, MarkerTimeline, MarkerUpdate, MigrationRefusal, Place, PollDraft, PreferenceRefusal,
+    Preferences, PreferencesPatch, ProfileField, ProfileImage, ProfileUpdate, Visibility,
 };
 use crate::rest::{HttpRequest, HttpResponse, RestInstance, Transport};
 use crate::{Error, Instance, Result};
@@ -597,6 +597,8 @@ fn edit_status_sends_all_draft_fields_and_clears_cw_and_sensitive() {
                 .hide_totals(true),
         ),
         language: Some("de".to_owned()),
+        place: None,
+        event: None,
     };
     block_on(instance.edit_status("10", &full_draft)).expect("edit_status full");
 
@@ -644,6 +646,8 @@ fn schedule_sends_language_poll_and_idempotency_key() {
                 .hide_totals(true),
         ),
         language: Some("fr".to_owned()),
+        place: None,
+        event: None,
     };
 
     block_on(instance.schedule(&draft, "2026-12-01T12:00:00Z")).expect("schedule");
@@ -677,6 +681,8 @@ fn post_status_sends_draft_fields_and_idempotency_key() {
         sensitive: false,
         poll: None,
         language: Some("en".to_owned()),
+        place: None,
+        event: None,
     };
 
     block_on(instance.post_status(&draft)).expect("post_status");
@@ -690,6 +696,91 @@ fn post_status_sends_draft_fields_and_idempotency_key() {
     assert!(!pairs.iter().any(|(k, _)| k == "spoiler_text"));
     assert!(!pairs.iter().any(|(k, _)| k == "sensitive"));
     assert_eq!(recorded[0].header("Idempotency-Key"), Some("post-idem-1"));
+}
+
+#[test]
+fn post_status_sends_place_and_event_as_json() {
+    let (instance, requests) = instance_with(vec![ok_json(MINIMAL_STATUS_JSON)]);
+    let draft = Draft {
+        text: "see you there".to_owned(),
+        visibility: Visibility::Public,
+        in_reply_to_id: None,
+        idempotency_key: Some("post-place-event".to_owned()),
+        media_ids: Vec::new(),
+        spoiler_text: String::new(),
+        sensitive: false,
+        poll: None,
+        language: None,
+        place: Some(Place {
+            name: "Rust Camp".to_owned(),
+            latitude: Some(59.91),
+            longitude: Some(10.75),
+            url: None,
+        }),
+        event: Some(EventDraft {
+            start_time: "2026-12-01T18:00:00Z".to_owned(),
+            end_time: Some("2026-12-01T21:00:00Z".to_owned()),
+        }),
+    };
+
+    block_on(instance.post_status(&draft)).expect("post_status with place and event");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].url, "https://mastodon.example/api/v1/statuses");
+    assert_eq!(
+        recorded[0].header("Idempotency-Key"),
+        Some("post-place-event")
+    );
+    let body = request_json(&recorded[0]);
+    assert_eq!(body["status"], "see you there");
+    assert_eq!(body["place"]["name"], "Rust Camp");
+    assert_eq!(body["place"]["latitude"], 59.91);
+    assert_eq!(body["place"]["longitude"], 10.75);
+    assert!(body["place"].get("url").is_none(), "{body}");
+    assert_eq!(body["event"]["start_time"], "2026-12-01T18:00:00Z");
+    assert_eq!(body["event"]["end_time"], "2026-12-01T21:00:00Z");
+    assert!(body.get("language").is_none(), "{body}");
+}
+
+#[test]
+fn attendance_posts_choice_and_decodes_the_updated_status() {
+    let (instance, requests) = instance_with(vec![ok_json(
+        r#"{
+            "id": "10",
+            "created_at": "2026-01-01T00:00:00Z",
+            "content": "event",
+            "visibility": "public",
+            "account": {"id": "1", "acct": "alice", "display_name": "Alice"},
+            "event": {
+                "start_time": "2026-12-01T18:00:00Z",
+                "will_attend": 1,
+                "might_attend": 0,
+                "will_not_attend": 0,
+                "viewer_attendance": "will_attend"
+            }
+        }"#,
+    )]);
+
+    let status = block_on(instance.attend("10", Attendance::WillAttend)).expect("attend");
+    assert_eq!(
+        status
+            .event
+            .as_ref()
+            .and_then(|event| event.viewer_attendance),
+        Some(Attendance::WillAttend)
+    );
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(
+        recorded[0].url,
+        "https://mastodon.example/api/v1/statuses/10/attendance"
+    );
+    assert_eq!(
+        request_json(&recorded[0]),
+        serde_json::json!({ "attendance": "will_attend" })
+    );
 }
 
 #[test]

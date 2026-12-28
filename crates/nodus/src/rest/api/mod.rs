@@ -22,9 +22,9 @@ use crate::actions::{
 };
 use crate::api::InstanceApi;
 use crate::model::{
-    Account, Announcement, Context, Conversation, Draft, FeaturedTag, Filter, List, LocalId,
-    MarkerTimeline, Markers, Notification, Page, PageParams, Preferences, Relationship,
-    SearchResults, Status, StreamKind,
+    Account, Announcement, Context, Conversation, Draft, EventDraft, FeaturedTag, Filter, List,
+    LocalId, MarkerTimeline, Markers, Notification, Page, PageParams, Place, PollDraft,
+    Preferences, Relationship, SearchResults, Status, StreamKind,
 };
 use crate::rest::{RestInstance, Transport};
 use crate::{Error, Result};
@@ -214,8 +214,13 @@ impl<T: Transport> InstanceApi for RestInstance<T> {
 
     async fn post_status(&self, draft: &Draft) -> Result<Status> {
         let url = self.url("/api/v1/statuses")?;
-        let form = status_form(draft, false);
-        let request = attach_idempotency_key(self.post_form(url, &form), draft);
+        let request = if status_uses_json(draft) {
+            let body = status_json(draft, None)?;
+            attach_idempotency_key(self.post_body(url, "application/json", body), draft)
+        } else {
+            let form = status_form(draft, false);
+            attach_idempotency_key(self.post_form(url, &form), draft)
+        };
         self.fetch(request).await
     }
 
@@ -273,6 +278,54 @@ pub(super) fn status_form(draft: &Draft, for_edit: bool) -> Vec<(&'static str, S
         }
     }
     form
+}
+
+/// Whether a draft carries structured members that travel as a JSON body.
+///
+/// Plain posts keep Mastodon's form encoding; `place` and `event` are nested objects a
+/// bracket form cannot spell without a matching parser on the other end, so a draft that
+/// carries either goes as JSON.
+pub(super) fn status_uses_json(draft: &Draft) -> bool {
+    draft.place.is_some() || draft.event.is_some()
+}
+
+/// The JSON body for a draft carrying `place` and/or `event`.
+#[derive(serde::Serialize)]
+struct StatusJson<'a> {
+    status: &'a str,
+    visibility: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_reply_to_id: Option<&'a str>,
+    media_ids: &'a [String],
+    spoiler_text: &'a str,
+    sensitive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poll: Option<&'a PollDraft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<&'a Place>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<&'a EventDraft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_at: Option<&'a str>,
+}
+
+pub(super) fn status_json(draft: &Draft, scheduled_at: Option<&str>) -> Result<Vec<u8>> {
+    let body = StatusJson {
+        status: &draft.text,
+        visibility: draft.visibility.as_str(),
+        in_reply_to_id: draft.in_reply_to_id.as_deref(),
+        media_ids: &draft.media_ids,
+        spoiler_text: &draft.spoiler_text,
+        sensitive: draft.sensitive,
+        language: draft.language.as_deref(),
+        poll: draft.poll.as_ref(),
+        place: draft.place.as_ref(),
+        event: draft.event.as_ref(),
+        scheduled_at,
+    };
+    serde_json::to_vec(&body).map_err(|error| Error::Transport(format!("status body: {error}")))
 }
 
 /// Attaches the draft's `Idempotency-Key` header if present.

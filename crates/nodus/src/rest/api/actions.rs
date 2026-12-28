@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::actions::{AccountActions, Browse, MediaActions, Search, StatusActions};
 use crate::model::{
-    Account, Conversation, Draft, HistoryEntry, List, LocalId, MediaAttachment, Page, PageParams,
-    Poll, ProfileField, ProfileUpdate, Relationship, SearchResults, Status,
+    Account, Attendance, Conversation, Draft, HistoryEntry, List, LocalId, MediaAttachment, Page,
+    PageParams, Poll, ProfileField, ProfileUpdate, Relationship, SearchResults, Status,
 };
 use crate::rest::{RestInstance, Transport};
 use crate::{Error, Result};
@@ -101,6 +101,15 @@ impl<T: Transport> StatusActions for RestInstance<T> {
             .map(|choice| ("choices[]", choice.to_string()))
             .collect();
         self.fetch(self.post_form(url, &form)).await
+    }
+
+    async fn attend(&self, id: &str, attendance: Attendance) -> Result<Status> {
+        let url = self.url_segments(&["api", "v1", "statuses", id, "attendance"])?;
+        let body = serde_json::json!({ "attendance": attendance });
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|error| Error::Transport(format!("attendance body: {error}")))?;
+        self.fetch(self.post_body(url, "application/json", bytes))
+            .await
     }
 
     async fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {

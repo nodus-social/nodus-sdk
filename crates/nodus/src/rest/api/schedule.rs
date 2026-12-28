@@ -15,9 +15,14 @@ impl<T: Transport> ScheduleActions for RestInstance<T> {
 
     async fn schedule(&self, draft: &Draft, at: &str) -> Result<ScheduledStatus> {
         let url = self.url("/api/v1/statuses")?;
-        let mut form = super::status_form(draft, false);
-        form.push(("scheduled_at", at.to_owned()));
-        let request = super::attach_idempotency_key(self.post_form(url, &form), draft);
+        let request = if super::status_uses_json(draft) {
+            let body = super::status_json(draft, Some(at))?;
+            super::attach_idempotency_key(self.post_body(url, "application/json", body), draft)
+        } else {
+            let mut form = super::status_form(draft, false);
+            form.push(("scheduled_at", at.to_owned()));
+            super::attach_idempotency_key(self.post_form(url, &form), draft)
+        };
         self.fetch(request).await
     }
 

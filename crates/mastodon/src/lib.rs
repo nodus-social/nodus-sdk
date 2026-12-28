@@ -285,6 +285,13 @@ impl<T: Transport> StatusActions for MastodonInstance<T> {
     async fn vote(&self, poll_id: &str, choices: &[usize]) -> Result<Poll> {
         StatusActions::vote(&self.0, poll_id, choices).await
     }
+    async fn attend(
+        &self,
+        id: &str,
+        attendance: nodus_client_core::model::Attendance,
+    ) -> Result<Status> {
+        StatusActions::attend(&self.0, id, attendance).await
+    }
     async fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
         StatusActions::history(&self.0, id).await
     }

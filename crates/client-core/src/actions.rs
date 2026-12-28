@@ -23,14 +23,14 @@ use core::future::Future;
 use crate::model::{
     Account, AccountAlias, AccountDetail, AccountNote, AdminAccount, AdminAccountQuery, AdminAlert,
     AdminMeasure, AdminMeta, AdminOverview, Announcement, AnnouncementDraft, AssetUpload,
-    AuditEntry, AuditFilter, AuthSession, Conversation, CustomEmoji, DomainAllow, DomainBlock,
-    DomainBlockDraft, DomainImportOutcome, DomainSeverity, Draft, EmailDomainBlock, FeaturedTag,
-    Filter, FilterDraft, FilterV1, FilterV1Draft, FlagState, HistoryEntry, InstanceInfo, Language,
-    List, LocalId, MarkerTimeline, MarkerUpdate, Markers, MediaAttachment, ModerationAction,
-    NewScanner, NodeLog, Page, PageParams, Poll, Preferences, PreferencesPatch, Relationship,
-    Report, ReportDraft, ReportFilter, ReportState, Rule, Scan, ScanFlag, ScanRequest,
-    ScanSeverity, Scanner, ScannerAsset, ScannerRule, ScheduledStatus, SearchResults, Status,
-    Suggestion, Tag, Topology, TrendingLink, TriggerOutcome, WarningPreset,
+    Attendance, AuditEntry, AuditFilter, AuthSession, Conversation, CustomEmoji, DomainAllow,
+    DomainBlock, DomainBlockDraft, DomainImportOutcome, DomainSeverity, Draft, EmailDomainBlock,
+    FeaturedTag, Filter, FilterDraft, FilterV1, FilterV1Draft, FlagState, HistoryEntry,
+    InstanceInfo, Language, List, LocalId, MarkerTimeline, MarkerUpdate, Markers, MediaAttachment,
+    ModerationAction, NewScanner, NodeLog, Page, PageParams, Poll, Preferences, PreferencesPatch,
+    Relationship, Report, ReportDraft, ReportFilter, ReportState, Rule, Scan, ScanFlag,
+    ScanRequest, ScanSeverity, Scanner, ScannerAsset, ScannerRule, ScheduledStatus, SearchResults,
+    Status, Suggestion, Tag, Topology, TrendingLink, TriggerOutcome, WarningPreset,
 };
 
 /// Things done to a status.
@@ -75,6 +75,13 @@ pub trait StatusActions {
         poll_id: &str,
         choices: &[usize],
     ) -> impl Future<Output = Result<Poll, Self::Error>>;
+
+    /// Sets the signed-in account's attendance answer for an event status.
+    fn attend(
+        &self,
+        id: &str,
+        attendance: Attendance,
+    ) -> impl Future<Output = Result<Status, Self::Error>>;
 
     /// The edit history, oldest first.
     fn history(&self, id: &str) -> impl Future<Output = Result<Vec<HistoryEntry>, Self::Error>>;

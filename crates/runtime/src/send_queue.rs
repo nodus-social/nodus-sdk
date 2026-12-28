@@ -449,6 +449,8 @@ mod tests {
             card: None,
             reactions: Vec::new(),
             viewer_reaction: None,
+            place: None,
+            event: None,
         }
     }
 
@@ -761,6 +763,8 @@ mod tests {
             sensitive: false,
             poll: None,
             language: None,
+            place: None,
+            event: None,
         })))
         .expect("enqueue");
         assert_eq!(sdk.send_queue().local_echoes(&account()).len(), 1);
@@ -815,6 +819,8 @@ mod tests {
                     sensitive: false,
                     poll: None,
                     language: None,
+                    place: None,
+                    event: None,
                 }),
                 created_at: 10,
                 status: LocalEchoStatus::Pending,
@@ -859,6 +865,8 @@ mod tests {
                 sensitive: false,
                 poll: None,
                 language: None,
+                place: None,
+                event: None,
             }),
             created_at: 100,
             status: LocalEchoStatus::Pending,
@@ -918,6 +926,8 @@ mod tests {
             card: None,
             reactions: Vec::new(),
             viewer_reaction: None,
+            place: None,
+            event: None,
         };
         assert_eq!(q.reconcile_remote_echo(&remote).as_deref(), Some("local-1"));
         assert_eq!(q.items, Vec::<QueuedItem>::new());
