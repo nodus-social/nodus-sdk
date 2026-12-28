@@ -181,6 +181,7 @@ fn positive_dim(value: Option<f64>) -> Option<u32> {
     if rounded <= 0.0 || rounded > f64::from(u32::MAX) {
         return None;
     }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Some(rounded as u32)
 }
 

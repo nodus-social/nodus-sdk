@@ -39,8 +39,9 @@ thiserror = "2"
 url = "2"
 
 [workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
-missing_debug_implementations = "warn"
+missing_debug_implementations = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

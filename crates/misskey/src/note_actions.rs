@@ -118,7 +118,7 @@ impl<T: Transport> MisskeyInstance<T> {
         self.reactions(note_id).await
     }
 
-    /// Resolves a remote ActivityPub URI on this Misskey instance via `/api/ap/show`.
+    /// Resolves a remote `ActivityPub` URI on this Misskey instance via `/api/ap/show`.
     ///
     /// Equivalent to Mastodon's `GET /api/v2/search?q={uri}&resolve=true&limit=1`,
     /// pulling a remote actor or note into the home instance's local store.

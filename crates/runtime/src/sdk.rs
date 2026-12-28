@@ -418,7 +418,11 @@ where
 
 const MAX_EMBEDDED_DEPTH: u8 = 3;
 
-fn insert_status_tree(held: &mut std::collections::HashMap<String, Status>, status: Status, depth: u8) {
+fn insert_status_tree(
+    held: &mut std::collections::HashMap<String, Status>,
+    status: Status,
+    depth: u8,
+) {
     if depth < MAX_EMBEDDED_DEPTH {
         if let Some(reblog) = status.reblog.as_deref() {
             insert_status_tree(held, reblog.clone(), depth + 1);
@@ -430,7 +434,11 @@ fn insert_status_tree(held: &mut std::collections::HashMap<String, Status>, stat
     held.insert(status.id.clone(), status);
 }
 
-fn insert_quote_tree(held: &mut std::collections::HashMap<String, Status>, status: Status, depth: u8) {
+fn insert_quote_tree(
+    held: &mut std::collections::HashMap<String, Status>,
+    status: Status,
+    depth: u8,
+) {
     if depth < MAX_EMBEDDED_DEPTH {
         if let Some(reblog) = status.reblog.as_deref() {
             insert_quote_tree(held, reblog.clone(), depth + 1);
@@ -831,8 +839,13 @@ where
         self.state.accounts.with(|held| {
             held.values()
                 .find(|acct| {
-                    let norm = acct.acct.trim().trim_start_matches('@').to_ascii_lowercase();
-                    norm == wanted_full || (local_matches && !norm.contains('@') && norm == wanted_name)
+                    let norm = acct
+                        .acct
+                        .trim()
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase();
+                    norm == wanted_full
+                        || (local_matches && !norm.contains('@') && norm == wanted_name)
                 })
                 .cloned()
         })
