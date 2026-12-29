@@ -131,6 +131,9 @@ impl<T: Transport> InstanceApi for RestInstance<T> {
             if query.filter.only_replies() {
                 pairs.append_pair("only_replies", "true");
             }
+            if query.pinned {
+                pairs.append_pair("pinned", "true");
+            }
             if query.sort != crate::model::ProfilePostSort::Newest {
                 pairs.append_pair("sort", query.sort.as_str());
             }

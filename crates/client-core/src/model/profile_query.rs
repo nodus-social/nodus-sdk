@@ -176,10 +176,17 @@ pub struct ProfilePostQuery {
     pub filter: ProfilePostFilter,
     /// Active post sort order.
     pub sort: ProfilePostSort,
+    /// Restrict the page to statuses pinned to the profile.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Compact data-oriented sort/filter projection for a [`Status`]
 /// (inspired by `matrix-sdk-ui::room_list_service::RoomListItem`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the compact index mirrors independent status attributes"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusIndexEntry<'a> {
     /// Original slice index.
@@ -196,6 +203,8 @@ pub struct StatusIndexEntry<'a> {
     pub is_boost: bool,
     /// Whether the status carries attached media.
     pub has_media: bool,
+    /// Whether the author pinned the status to their profile.
+    pub is_pinned: bool,
 }
 
 impl<'a> StatusIndexEntry<'a> {
@@ -211,6 +220,7 @@ impl<'a> StatusIndexEntry<'a> {
             is_reply: status.in_reply_to_id.is_some(),
             is_boost: status.reblog.is_some(),
             has_media: !inner.media_attachments.is_empty(),
+            is_pinned: status.pinned == Some(true),
         }
     }
 }
@@ -315,12 +325,15 @@ pub fn project_status_indices(statuses: &[Status], query: ProfilePostQuery) -> V
         .iter()
         .enumerate()
         .map(|(i, s)| StatusIndexEntry::from_status(i, s))
-        .filter(|e| match query.filter {
-            ProfilePostFilter::All => true,
-            ProfilePostFilter::PostsOnly => !e.is_reply && !e.is_boost,
-            ProfilePostFilter::RepliesOnly => e.is_reply,
-            ProfilePostFilter::MediaOnly => e.has_media,
-            ProfilePostFilter::NoBoosts => !e.is_boost,
+        .filter(|e| {
+            (!query.pinned || e.is_pinned)
+                && match query.filter {
+                    ProfilePostFilter::All => true,
+                    ProfilePostFilter::PostsOnly => !e.is_reply && !e.is_boost,
+                    ProfilePostFilter::RepliesOnly => e.is_reply,
+                    ProfilePostFilter::MediaOnly => e.has_media,
+                    ProfilePostFilter::NoBoosts => !e.is_boost,
+                }
         })
         .collect();
     match query.sort {
@@ -390,11 +403,22 @@ pub fn project_account_indices(
 }
 
 impl ProfilePostQuery {
-    /// True when both filter and sort are at their defaults.
+    /// The query for the statuses an account pinned to its profile.
+    #[must_use]
+    pub const fn pinned() -> Self {
+        Self {
+            filter: ProfilePostFilter::All,
+            sort: ProfilePostSort::Newest,
+            pinned: true,
+        }
+    }
+
+    /// True when filter, sort, and pinned are all at their defaults.
     #[must_use]
     pub const fn is_default(self) -> bool {
         matches!(self.filter, ProfilePostFilter::All)
             && matches!(self.sort, ProfilePostSort::Newest)
+            && !self.pinned
     }
 
     /// Applies the filter and sort order locally (used for non-Nodus compatibility).
@@ -845,6 +869,7 @@ mod tests {
             ProfilePostQuery {
                 filter: ProfilePostFilter::MediaOnly,
                 sort: ProfilePostSort::Newest,
+                pinned: false,
             },
             true,
         );
@@ -863,6 +888,18 @@ mod tests {
     }
 
     #[test]
+    fn pinned_query_filters_to_pinned_statuses_and_is_not_default() {
+        let mut pinned = status("p1", 0, 0, false, "2026-01-03T00:00:00Z");
+        pinned.pinned = Some(true);
+        let items = vec![status("plain", 0, 0, false, "2026-01-01T00:00:00Z"), pinned];
+
+        let query = ProfilePostQuery::pinned();
+        assert!(!query.is_default());
+        let ids: Vec<String> = query.apply_local(items).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec!["p1"]);
+    }
+
+    #[test]
     fn profile_posts_local_filter_and_sort() {
         let items = vec![
             status("1", 2, 10, false, "2026-01-01T00:00:00Z"),
@@ -872,6 +909,7 @@ mod tests {
         let query = ProfilePostQuery {
             filter: ProfilePostFilter::PostsOnly,
             sort: ProfilePostSort::MostLiked,
+            pinned: false,
         };
         let ids: Vec<String> = query.apply_local(items).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec!["3", "1"]);

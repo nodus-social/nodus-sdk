@@ -1340,3 +1340,23 @@ fn aliases_read_add_and_remove_use_the_accounts_aliases_route() {
         "https://mastodon.example/api/v1/accounts/aliases/9"
     );
 }
+
+#[test]
+fn account_statuses_query_forwards_pinned_profile_posts() {
+    let (instance, requests) = instance_with(vec![ok_json("[]")]);
+
+    block_on(instance.account_statuses_query(
+        &LocalId("42".to_owned()),
+        &crate::model::ProfilePostQuery::pinned(),
+        crate::model::PageParams::first(10),
+    ))
+    .expect("pinned statuses");
+
+    let sent = requests.borrow();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "GET");
+    assert_eq!(
+        sent[0].url,
+        "https://mastodon.example/api/v1/accounts/42/statuses?limit=10&pinned=true"
+    );
+}

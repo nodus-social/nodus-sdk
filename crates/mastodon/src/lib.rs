@@ -129,6 +129,7 @@ const fn mastodon_safe_post_query(query: ProfilePostQuery) -> ProfilePostQuery {
     ProfilePostQuery {
         filter,
         sort: ProfilePostSort::Newest,
+        pinned: query.pinned,
     }
 }
 
