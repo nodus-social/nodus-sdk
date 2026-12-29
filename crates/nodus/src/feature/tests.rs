@@ -116,6 +116,8 @@ fn every_name_in_the_vocabulary_parses() {
         "media_library",
         "libraries",
         "library_progress",
+        "groups",
+        "attendance",
     ];
     assert_eq!(published.len(), Feature::COUNT);
     for name in published {
@@ -203,6 +205,8 @@ fn the_vocabulary_is_exactly_the_named_list() {
         "media_library",
         "libraries",
         "library_progress",
+        "groups",
+        "attendance",
     ];
     ours.sort_unstable();
     backend.sort_unstable();

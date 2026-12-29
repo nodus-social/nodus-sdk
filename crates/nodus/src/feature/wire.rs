@@ -80,6 +80,8 @@ impl Feature {
             Self::MediaLibrary => "media_library",
             Self::Libraries => "libraries",
             Self::LibraryProgress => "library_progress",
+            Self::Groups => "groups",
+            Self::Attendance => "attendance",
         }
     }
 

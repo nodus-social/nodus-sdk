@@ -15,9 +15,17 @@ pub(super) fn search_needs_resolve(query: &str) -> bool {
     if trimmed.contains("://") {
         return true;
     }
-    trimmed
+    let without_scheme = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acct:"))
+    {
+        &trimmed[5..]
+    } else {
+        trimmed
+    };
+    without_scheme
         .strip_prefix('@')
-        .unwrap_or(trimmed)
+        .unwrap_or(without_scheme)
         .split_once('@')
         .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
 }

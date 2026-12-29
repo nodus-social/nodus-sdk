@@ -85,6 +85,8 @@ impl Feature {
             Self::MediaLibrary => 70,
             Self::Libraries => 71,
             Self::LibraryProgress => 72,
+            Self::Groups => 73,
+            Self::Attendance => 74,
         }
     }
 }

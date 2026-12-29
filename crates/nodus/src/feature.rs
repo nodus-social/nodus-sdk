@@ -167,6 +167,10 @@ pub enum Feature {
     Libraries,
     /// A reader's place in one library (`/api/v1/libraries/:id/progress` on Nodus).
     LibraryProgress,
+    /// Instance-local groups with roles, channels and messages (`/api/v1/groups` on Nodus).
+    Groups,
+    /// Event attendance responses (`/api/v1/statuses/:id/attendance` on Nodus).
+    Attendance,
 }
 
 impl Feature {
@@ -174,7 +178,7 @@ impl Feature {
     ///
     /// Stated separately from [`Feature::ALL`] so the two must agree; the assertion
     /// below turns a forgotten row into a compile error rather than a missing bit.
-    pub const COUNT: usize = 73;
+    pub const COUNT: usize = 75;
 
     /// Every capability this build names.
     ///
@@ -254,6 +258,8 @@ impl Feature {
         Self::MediaLibrary,
         Self::Libraries,
         Self::LibraryProgress,
+        Self::Groups,
+        Self::Attendance,
     ];
 }
 

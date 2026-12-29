@@ -116,9 +116,10 @@ impl PictureMeta {
 /// One role or tag an account carries.
 ///
 /// Nodus emits remote Misskey roles and local profile tags in one `roles` array, each
-/// object shaped `{name, color, icon_url, description, badge}`. `name` and `description`
-/// are plain text, not HTML: a renderer must escape them before inserting them into a
-/// document. `color` is a CSS hex colour and `icon_url` an `http`/`https` URL when set.
+/// object shaped `{name, color, icon_url, icon_blurhash, description, badge}`. `name`
+/// and `description` are plain text, not HTML: a renderer must escape them before
+/// inserting them into a document. `color` is a CSS hex colour and `icon_url` an
+/// `http`/`https` URL when set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRole {
     /// Role or tag name, plain text.
@@ -130,12 +131,44 @@ pub struct AccountRole {
     /// Role icon URL, when one is published.
     #[serde(default)]
     pub icon_url: Option<String>,
+    /// Blurhash placeholder for the role icon, when one is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_blurhash: Option<String>,
     /// Description, plain text; empty when none.
     #[serde(default)]
     pub description: String,
     /// Whether the role is shown as a badge or tag beside the name.
     #[serde(default)]
     pub badge: bool,
+}
+
+/// One avatar decoration overlay attached to an account.
+///
+/// Stacked decorations may share the same `id` with different offsets, angles, or
+/// flips, so callers must not deduplicate entries by `id`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AvatarDecoration {
+    /// Decoration identifier (may repeat across stacked overlays).
+    #[serde(default)]
+    pub id: String,
+    /// Image URL for the decoration overlay.
+    #[serde(default)]
+    pub url: String,
+    /// Rotation angle, as reported by the instance.
+    #[serde(default)]
+    pub angle: f64,
+    /// Whether to flip the decoration horizontally.
+    #[serde(default, alias = "flipH")]
+    pub flip_h: bool,
+    /// Horizontal offset, clamped to `-1.0..=1.0`.
+    #[serde(default, alias = "offsetX")]
+    pub offset_x: f64,
+    /// Vertical offset, clamped to `-1.0..=1.0`.
+    #[serde(default, alias = "offsetY")]
+    pub offset_y: f64,
+    /// Whether to draw the decoration behind the avatar.
+    #[serde(default, alias = "showBelow")]
+    pub show_below: bool,
 }
 
 /// An account, as returned by `/api/v1/accounts/:id`.
@@ -255,6 +288,40 @@ pub struct Actor {
     /// serialising so a client that reposts the account does not invent the member.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<AccountRole>,
+    /// Avatar decoration overlays attached to the account.
+    ///
+    /// Entries are kept in wire order without deduplicating by `id` because profiles
+    /// may stack multiple copies of the same decoration at different offsets.
+    #[serde(
+        default,
+        alias = "avatarDecorations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub avatar_decorations: Vec<AvatarDecoration>,
+    /// Whether the account displays animated cat ears on its avatar (Misskey `isCat`).
+    #[serde(default, alias = "isCat")]
+    pub is_cat: bool,
+    /// Online presence state (`online`, `active`, `offline`, `unknown`), when exposed.
+    #[serde(
+        default,
+        alias = "onlineStatus",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub online_status: Option<String>,
+    /// Visibility of the account's followers list (`public`, `followers`, `private`).
+    #[serde(
+        default,
+        alias = "followersVisibility",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub followers_visibility: Option<String>,
+    /// Visibility of the account's following list (`public`, `followers`, `private`).
+    #[serde(
+        default,
+        alias = "followingVisibility",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub following_visibility: Option<String>,
 }
 
 impl Actor {

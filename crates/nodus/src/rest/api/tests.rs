@@ -795,7 +795,7 @@ fn attendance_posts_choice_and_decodes_the_updated_status() {
         }"#,
     )]);
 
-    let status = block_on(instance.attend("10", Attendance::WillAttend)).expect("attend");
+    let status = block_on(instance.attend("10", Some(Attendance::WillAttend))).expect("attend");
     assert_eq!(
         status
             .event
@@ -813,6 +813,45 @@ fn attendance_posts_choice_and_decodes_the_updated_status() {
     assert_eq!(
         request_json(&recorded[0]),
         serde_json::json!({ "attendance": "will_attend" })
+    );
+}
+
+#[test]
+fn attendance_none_posts_clear_and_decodes_the_updated_status() {
+    let (instance, requests) = instance_with(vec![ok_json(
+        r#"{
+            "id": "10",
+            "created_at": "2026-01-01T00:00:00Z",
+            "content": "event",
+            "visibility": "public",
+            "account": {"id": "1", "acct": "alice", "display_name": "Alice"},
+            "event": {
+                "start_time": "2026-12-01T18:00:00Z",
+                "will_attend": 0,
+                "might_attend": 0,
+                "will_not_attend": 0
+            }
+        }"#,
+    )]);
+
+    let status = block_on(instance.attend("10", None)).expect("clear attendance");
+    assert_eq!(
+        status
+            .event
+            .as_ref()
+            .and_then(|event| event.viewer_attendance),
+        None
+    );
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(
+        recorded[0].url,
+        "https://mastodon.example/api/v1/statuses/10/attendance"
+    );
+    assert_eq!(
+        request_json(&recorded[0]),
+        serde_json::json!({ "attendance": "clear" })
     );
 }
 

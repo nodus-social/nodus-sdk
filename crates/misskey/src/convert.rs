@@ -1,11 +1,17 @@
 //! The wire mapping. Misskey's shapes stay in this file.
 
 use nodus_client_core::model::{
-    Account, CredentialSource, CustomEmoji, LocalId, MediaAttachment, MediaKind, Mention,
-    MovedAccount, Notification, NotificationKind, Poll, PollOption, ProfileField, Relationship,
-    Status, Tag, Visibility,
+    Account, AccountRole, AvatarDecoration, CredentialSource, CustomEmoji, LocalId,
+    MediaAttachment, MediaKind, Mention, MovedAccount, Notification, NotificationKind, Poll,
+    PollOption, ProfileField, Relationship, Status, Tag, Visibility,
 };
 use serde_json::Value;
+use url::Url;
+
+const MAX_ACCOUNT_ROLES: usize = 64;
+const MAX_ROLE_NAME_CHARS: usize = 64;
+const MAX_ROLE_DESCRIPTION_CHARS: usize = 500;
+const MAX_AVATAR_DECORATIONS: usize = 16;
 
 /// Map a Misskey user to the account shape the views render.
 pub fn account(value: &Value) -> Option<Account> {
@@ -90,8 +96,31 @@ pub fn account(value: &Value) -> Option<Account> {
             .unwrap_or_default(),
         fields: profile_fields(value),
         emojis,
-        roles: Vec::new(),
+        roles: account_roles(value),
+        avatar_decorations: avatar_decorations(value),
+        is_cat: value.get("isCat").and_then(Value::as_bool).unwrap_or(false),
+        online_status: non_empty_string(value, "onlineStatus"),
+        followers_visibility: collection_visibility(value, "followersVisibility"),
+        following_visibility: collection_visibility(value, "followingVisibility"),
     })
+}
+
+/// Normalises Misskey's `followersVisibility` / `followingVisibility` (falling back to
+/// the legacy combined `ffVisibility`). `"specified"` maps to `"private"`.
+fn collection_visibility(value: &Value, key: &str) -> Option<String> {
+    let raw = value
+        .get(key)
+        .or_else(|| value.get("ffVisibility"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let normalized = match raw.as_str() {
+        "public" => "public",
+        "followers" => "followers",
+        "private" | "specified" => "private",
+        _ => return None,
+    };
+    Some(normalized.to_owned())
 }
 
 /// Misskey sends only the target's account id in `movedTo`; the rest is unknown here.
@@ -166,7 +195,8 @@ pub fn status(value: Value) -> Option<Status> {
         group_id: None,
         emojis,
         url: value.get("url").and_then(Value::as_str).map(str::to_owned),
-        sensitive: files.iter().any(|media| media.sensitive),
+        sensitive: (!files.is_empty() && files.iter().all(|media| media.sensitive))
+            || !cw.is_empty(),
         spoiler_text: cw.to_owned(),
         language: None,
         media_attachments: files,
@@ -586,6 +616,202 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+struct ParsedRole {
+    id: Option<String>,
+    display_order: Option<i64>,
+    order: usize,
+    role: AccountRole,
+}
+
+/// Merge Misskey's `roles` and `badgeRoles` into sorted [`AccountRole`] values.
+///
+/// Entries are deduplicated by `id` (when both have one) or trimmed sanitized `name`,
+/// marked `badge = true` when present in `badgeRoles`, sorted by `displayOrder`
+/// descending (`None` last, source order tie-breaker), and capped at `64`.
+fn account_roles(value: &Value) -> Vec<AccountRole> {
+    let mut entries: Vec<ParsedRole> = Vec::new();
+    let mut next_order = 0usize;
+
+    for (key, is_badge) in [("roles", false), ("badgeRoles", true)] {
+        let Some(items) = value.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+            let name = sanitize_plain_text(raw_name, MAX_ROLE_NAME_CHARS);
+            if name.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .map(str::to_owned);
+            let color = item
+                .get("color")
+                .and_then(Value::as_str)
+                .and_then(sanitize_hex_color);
+            let icon_url = item
+                .get("iconUrl")
+                .and_then(Value::as_str)
+                .and_then(sanitize_http_url);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|raw| sanitize_plain_text(raw, MAX_ROLE_DESCRIPTION_CHARS))
+                .unwrap_or_default();
+            let display_order = item.get("displayOrder").and_then(Value::as_i64);
+
+            if let Some(existing) = entries.iter_mut().find(|existing| {
+                let id_match = match (&existing.id, &id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                id_match || existing.role.name == name
+            }) {
+                existing.role.badge |= is_badge;
+                if existing.id.is_none() {
+                    existing.id = id;
+                }
+                if existing.role.color.is_none() {
+                    existing.role.color = color;
+                }
+                if existing.role.icon_url.is_none() {
+                    existing.role.icon_url = icon_url;
+                }
+                if existing.role.description.is_empty() {
+                    existing.role.description = description;
+                }
+                if existing.display_order.is_none() {
+                    existing.display_order = display_order;
+                }
+            } else {
+                entries.push(ParsedRole {
+                    id,
+                    display_order,
+                    order: next_order,
+                    role: AccountRole {
+                        name,
+                        color,
+                        icon_url,
+                        icon_blurhash: None,
+                        description,
+                        badge: is_badge,
+                    },
+                });
+                next_order += 1;
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| match (a.display_order, b.display_order) {
+        (Some(ord_a), Some(ord_b)) => ord_b.cmp(&ord_a).then(a.order.cmp(&b.order)),
+        (Some(_), None) => core::cmp::Ordering::Less,
+        (None, Some(_)) => core::cmp::Ordering::Greater,
+        (None, None) => a.order.cmp(&b.order),
+    });
+    entries.truncate(MAX_ACCOUNT_ROLES);
+    entries.into_iter().map(|entry| entry.role).collect()
+}
+
+/// Parse Misskey's `avatarDecorations` without deduplicating by `id`.
+fn avatar_decorations(value: &Value) -> Vec<AvatarDecoration> {
+    let Some(items) = value.get("avatarDecorations").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(sanitize_http_url)?;
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            Some(AvatarDecoration {
+                id,
+                url,
+                angle: finite_f64(item.get("angle")),
+                flip_h: boolean(item, "flipH"),
+                offset_x: clamped_offset(item.get("offsetX")),
+                offset_y: clamped_offset(item.get("offsetY")),
+                show_below: boolean(item, "showBelow"),
+            })
+        })
+        .take(MAX_AVATAR_DECORATIONS)
+        .collect()
+}
+
+fn sanitize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_plain_text(raw: &str, max_chars: usize) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+            }
+            continue;
+        }
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        stripped.push(ch);
+    }
+    stripped
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn finite_f64(value: Option<&Value>) -> f64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn clamped_offset(value: Option<&Value>) -> f64 {
+    finite_f64(value).clamp(-1.0, 1.0)
 }
 
 #[cfg(test)]
@@ -1024,5 +1250,327 @@ mod tests {
             "choices": [{ "text": "A", "votes": 0 }]
         });
         assert!(!poll_with_now(timeless, base_ms).expect("poll").expired);
+    }
+
+    #[test]
+    fn avatar_decorations_preserve_duplicate_ids_clamp_offsets_and_filter_urls() {
+        let user = serde_json::json!({
+            "id": "u1",
+            "username": "teruisi",
+            "host": "misskey.io",
+            "avatarDecorations": [
+                {
+                    "id": "9ma6n7he4cc60rgr",
+                    "url": "https://media.misskeyusercontent.jp/deco.png",
+                    "angle": 0.0,
+                    "flipH": false,
+                    "offsetX": -0.2,
+                    "offsetY": -0.2,
+                    "showBelow": false
+                },
+                {
+                    "id": "9ma6n7he4cc60rgr",
+                    "url": "https://media.misskeyusercontent.jp/deco.png",
+                    "angle": 0.25,
+                    "flipH": true,
+                    "offsetX": -0.1,
+                    "offsetY": 0.0,
+                    "showBelow": true
+                },
+                {
+                    "id": "9ma6n7he4cc60rgr",
+                    "url": "https://media.misskeyusercontent.jp/deco.png",
+                    "angle": 0.5,
+                    "flipH": false,
+                    "offsetX": 0.0,
+                    "offsetY": 0.1
+                },
+                {
+                    "id": "9ma6n7he4cc60rgr",
+                    "url": "https://media.misskeyusercontent.jp/deco.png",
+                    "angle": "not-a-number",
+                    "offsetX": 5.0,
+                    "offsetY": -3.5
+                },
+                {
+                    "id": "9ma6n7he4cc60rgr",
+                    "url": "https://media.misskeyusercontent.jp/deco.png",
+                    "angle": "Infinity",
+                    "offsetX": 0.2,
+                    "offsetY": 0.2
+                },
+                {
+                    "id": "bad-scheme",
+                    "url": "javascript:alert(1)"
+                },
+                {
+                    "id": "bad-creds",
+                    "url": "https://user:pass@misskey.io/deco.png"
+                },
+                {
+                    "id": "bad-space",
+                    "url": "https://misskey.io/deco one.png"
+                },
+                {
+                    "id": "bad-ctrl",
+                    "url": "https://misskey.io/deco\n.png"
+                }
+            ]
+        });
+
+        let parsed = account(&user).expect("account");
+        assert_eq!(parsed.avatar_decorations.len(), 5);
+        assert!(
+            parsed
+                .avatar_decorations
+                .iter()
+                .all(|deco| deco.id == "9ma6n7he4cc60rgr")
+        );
+        assert_eq!(parsed.avatar_decorations[0].offset_x, -0.2);
+        assert_eq!(parsed.avatar_decorations[0].offset_y, -0.2);
+        assert_eq!(parsed.avatar_decorations[1].angle, 0.25);
+        assert!(parsed.avatar_decorations[1].flip_h);
+        assert!(parsed.avatar_decorations[1].show_below);
+        assert_eq!(parsed.avatar_decorations[2].offset_x, 0.0);
+        assert_eq!(parsed.avatar_decorations[2].offset_y, 0.1);
+        assert_eq!(parsed.avatar_decorations[3].angle, 0.0);
+        assert_eq!(parsed.avatar_decorations[3].offset_x, 1.0);
+        assert_eq!(parsed.avatar_decorations[3].offset_y, -1.0);
+        assert_eq!(parsed.avatar_decorations[4].angle, 0.0);
+        assert_eq!(parsed.avatar_decorations[4].offset_x, 0.2);
+        assert_eq!(parsed.avatar_decorations[4].offset_y, 0.2);
+
+        let too_many: Vec<Value> = (0..20)
+            .map(|idx| {
+                serde_json::json!({
+                    "id": "same",
+                    "url": format!("https://misskey.io/deco-{idx}.png")
+                })
+            })
+            .collect();
+        let capped = account(&serde_json::json!({
+            "id": "u2",
+            "username": "bob",
+            "avatarDecorations": too_many
+        }))
+        .expect("account");
+        assert_eq!(capped.avatar_decorations.len(), 16);
+    }
+
+    #[test]
+    fn roles_and_badge_roles_merge_sanitize_and_sort_display_order_descending() {
+        let user = serde_json::json!({
+            "id": "u1",
+            "username": "alice",
+            "roles": [
+                {
+                    "id": "r-no-order",
+                    "name": "NoOrder",
+                    "color": "not-hex",
+                    "iconUrl": "ftp://misskey.io/icon.png",
+                    "description": "plain\u{0007}text"
+                },
+                {
+                    "id": "r-member",
+                    "name": "Member",
+                    "color": "#abc",
+                    "iconUrl": "https://misskey.io/member.png",
+                    "description": "<b>Regular</b> member",
+                    "displayOrder": 10
+                },
+                {
+                    "id": "r-verified",
+                    "name": "Verified",
+                    "color": "#112233aa",
+                    "iconUrl": "javascript:alert(1)",
+                    "description": "Verified account",
+                    "displayOrder": 1000
+                }
+            ],
+            "badgeRoles": [
+                {
+                    "name": " Verified ",
+                    "iconUrl": "https://misskey.io/verified.png",
+                    "displayOrder": 1000
+                },
+                {
+                    "name": "Supporter",
+                    "iconUrl": "https://misskey.io/supporter.png",
+                    "displayOrder": 100
+                },
+                {
+                    "id": "r-member",
+                    "name": "Member",
+                    "iconUrl": "https://user:pass@misskey.io/bad.png"
+                }
+            ]
+        });
+
+        let parsed = account(&user).expect("account");
+        let names: Vec<&str> = parsed.roles.iter().map(|role| role.name.as_str()).collect();
+        assert_eq!(names, vec!["Verified", "Supporter", "Member", "NoOrder"]);
+
+        let verified = &parsed.roles[0];
+        assert!(verified.badge);
+        assert_eq!(verified.color.as_deref(), Some("#112233aa"));
+        assert_eq!(
+            verified.icon_url.as_deref(),
+            Some("https://misskey.io/verified.png")
+        );
+        assert_eq!(verified.icon_blurhash, None);
+        assert_eq!(verified.description, "Verified account");
+
+        let supporter = &parsed.roles[1];
+        assert!(supporter.badge);
+        assert_eq!(
+            supporter.icon_url.as_deref(),
+            Some("https://misskey.io/supporter.png")
+        );
+
+        let member = &parsed.roles[2];
+        assert!(member.badge);
+        assert_eq!(member.color.as_deref(), Some("#abc"));
+        assert_eq!(
+            member.icon_url.as_deref(),
+            Some("https://misskey.io/member.png")
+        );
+        assert_eq!(member.description, "Regular member");
+
+        let no_order = &parsed.roles[3];
+        assert!(!no_order.badge);
+        assert_eq!(no_order.color, None);
+        assert_eq!(no_order.icon_url, None);
+        assert_eq!(no_order.description, "plaintext");
+    }
+
+    #[test]
+    fn cw_only_and_sensitive_files_mark_status_sensitive() {
+        let base_user = serde_json::json!({
+            "id": "u1",
+            "username": "alice"
+        });
+        let cw_only = serde_json::json!({
+            "id": "n1",
+            "createdAt": "2026-11-12T03:00:00.000Z",
+            "text": "spoiler body",
+            "cw": "plot twist",
+            "user": base_user,
+            "files": []
+        });
+        let cw_status = status(cw_only).expect("status");
+        assert!(cw_status.sensitive);
+        assert_eq!(cw_status.spoiler_text, "plot twist");
+
+        let sensitive_file = serde_json::json!({
+            "id": "n2",
+            "createdAt": "2026-11-12T03:00:00.000Z",
+            "text": "media body",
+            "cw": null,
+            "user": base_user,
+            "files": [{
+                "id": "f1",
+                "type": "image",
+                "url": "https://misskey.example/f1.png",
+                "isSensitive": true
+            }]
+        });
+        let file_status = status(sensitive_file).expect("status");
+        assert!(file_status.sensitive);
+        assert!(file_status.media_attachments[0].sensitive);
+        assert_eq!(file_status.spoiler_text, "");
+
+        let plain = serde_json::json!({
+            "id": "n3",
+            "createdAt": "2026-11-12T03:00:00.000Z",
+            "text": "plain",
+            "cw": "",
+            "user": base_user,
+            "files": [{
+                "id": "f2",
+                "type": "image",
+                "url": "https://misskey.example/f2.png",
+                "isSensitive": false
+            }]
+        });
+        let plain_status = status(plain).expect("status");
+        assert!(!plain_status.sensitive);
+        assert!(!plain_status.media_attachments[0].sensitive);
+    }
+
+    #[test]
+    fn mixed_sensitivity_files_preserve_per_attachment_flags() {
+        let mixed = serde_json::json!({
+            "id": "n4",
+            "createdAt": "2026-11-12T03:00:00.000Z",
+            "text": "mixed media",
+            "cw": null,
+            "user": {
+                "id": "u1",
+                "username": "alice"
+            },
+            "files": [
+                {
+                    "id": "f-safe",
+                    "type": "image",
+                    "url": "https://misskey.example/f-safe.png",
+                    "isSensitive": false
+                },
+                {
+                    "id": "f-nsfw",
+                    "type": "image",
+                    "url": "https://misskey.example/f-nsfw.png",
+                    "isSensitive": true
+                }
+            ]
+        });
+        let mixed_status = status(mixed).expect("status");
+        assert!(!mixed_status.sensitive);
+        assert!(!mixed_status.media_attachments[0].sensitive);
+        assert!(mixed_status.media_attachments[1].sensitive);
+    }
+
+    #[test]
+    fn misskey_account_parses_cat_ears_online_status_and_collection_visibility() {
+        let user = serde_json::json!({
+            "id": "9h90czoiiy",
+            "username": "ochanomiya",
+            "host": null,
+            "name": "まったりしてる茶之宮",
+            "isCat": true,
+            "onlineStatus": "online",
+            "ffVisibility": "followers",
+            "followersVisibility": "specified",
+            "followingVisibility": "public",
+            "avatarDecorations": [
+                {
+                    "id": "9ma6ms34eagl06a5",
+                    "offsetY": -0.125,
+                    "url": "https://media.misskeyusercontent.jp/io/4825c4ff-713b-49d2-a10d-99f7a7a686db.png"
+                }
+            ],
+            "badgeRoles": [{
+                "name": "FANBOX サポーター",
+                "iconUrl": "https://media.misskeyusercontent.jp/misskey/6e3b469e-16ed-4cc2-9098-215b441da254.png",
+                "displayOrder": 15
+            }]
+        });
+        let parsed = account(&user).expect("account");
+        assert!(parsed.is_cat);
+        assert_eq!(parsed.online_status.as_deref(), Some("online"));
+        assert_eq!(parsed.followers_visibility.as_deref(), Some("private"));
+        assert_eq!(parsed.following_visibility.as_deref(), Some("public"));
+        assert_eq!(parsed.avatar_decorations.len(), 1);
+        assert_eq!(parsed.roles.len(), 1);
+
+        let fallback = serde_json::json!({
+            "id": "u2",
+            "username": "bob",
+            "ffVisibility": "followers"
+        });
+        let parsed_fb = account(&fallback).expect("fallback account");
+        assert!(!parsed_fb.is_cat);
+        assert_eq!(parsed_fb.online_status, None);
+        assert_eq!(parsed_fb.followers_visibility.as_deref(), Some("followers"));
+        assert_eq!(parsed_fb.following_visibility.as_deref(), Some("followers"));
     }
 }

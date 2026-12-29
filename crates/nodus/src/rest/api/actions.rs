@@ -103,9 +103,12 @@ impl<T: Transport> StatusActions for RestInstance<T> {
         self.fetch(self.post_form(url, &form)).await
     }
 
-    async fn attend(&self, id: &str, attendance: Attendance) -> Result<Status> {
+    async fn attend(&self, id: &str, attendance: Option<Attendance>) -> Result<Status> {
         let url = self.url_segments(&["api", "v1", "statuses", id, "attendance"])?;
-        let body = serde_json::json!({ "attendance": attendance });
+        let body = match attendance {
+            Some(value) => serde_json::json!({ "attendance": value }),
+            None => serde_json::json!({ "attendance": "clear" }),
+        };
         let bytes = serde_json::to_vec(&body)
             .map_err(|error| Error::Transport(format!("attendance body: {error}")))?;
         self.fetch(self.post_body(url, "application/json", bytes))

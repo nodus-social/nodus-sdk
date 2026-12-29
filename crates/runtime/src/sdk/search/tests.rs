@@ -11,6 +11,11 @@ fn links_and_qualified_handles_need_resolution() {
         "alice@remote.test",
         "@alice@remote.test",
         "  @alice@remote.test  ",
+        "@123456seven89x@misskey.io",
+        "123456seven89x@misskey.io",
+        "acct:123456seven89x@misskey.io",
+        "ACCT:123456seven89x@misskey.io",
+        "https://misskey.io/@123456seven89x",
     ] {
         assert!(search_needs_resolve(query), "expected {query:?} to resolve");
     }

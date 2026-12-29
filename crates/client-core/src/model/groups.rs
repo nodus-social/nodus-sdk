@@ -141,6 +141,9 @@ pub struct GroupDraft {
     /// Who may see the group.
     #[serde(default)]
     pub visibility: GroupVisibility,
+    /// Optional initial channel created atomically with the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 /// A partial update to a group.

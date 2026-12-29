@@ -166,6 +166,8 @@ mod tests {
         (Feature::MediaLibrary, false, false, false),
         (Feature::Libraries, false, false, false),
         (Feature::LibraryProgress, false, false, false),
+        (Feature::Groups, false, false, false),
+        (Feature::Attendance, false, false, false),
     ];
 
     #[test]

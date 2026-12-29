@@ -257,6 +257,7 @@ mod tests {
             name: "Rust".to_owned(),
             description: "Systems".to_owned(),
             visibility: GroupVisibility::Private,
+            channel: None,
         };
         let created = block_on(client.create_group(&draft)).expect("created group");
         assert_eq!(created.id, "g1");
@@ -268,6 +269,23 @@ mod tests {
         assert_eq!(body["name"], "Rust");
         assert_eq!(body["description"], "Systems");
         assert_eq!(body["visibility"], "private");
+        assert!(body.get("channel").is_none());
+    }
+
+    #[test]
+    fn create_group_includes_initial_channel_when_set() {
+        let (client, seen) = instance(r#"{"id":"g1"}"#);
+        let draft = GroupDraft {
+            name: "Rust".to_owned(),
+            description: "Systems".to_owned(),
+            visibility: GroupVisibility::Public,
+            channel: Some("general".to_owned()),
+        };
+        block_on(client.create_group(&draft)).expect("created group");
+
+        let requests = seen.borrow();
+        let body = json_of(&requests[0]);
+        assert_eq!(body["channel"], "general");
     }
 
     #[test]

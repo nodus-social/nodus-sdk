@@ -188,5 +188,9 @@ pub(super) const fn decision(feature: Feature) -> [bool; 3] {
         // per-reader position exists, and `404` on both is the probe's whole answer.
         Feature::Libraries => [false, false, false],
         Feature::LibraryProgress => [false, false, false],
+        // Nodus-only extension surfaces: groups and event attendance have no baseline
+        // Mastodon or Misskey client API counterpart.
+        Feature::Groups => [false, false, false],
+        Feature::Attendance => [false, false, false],
     }
 }

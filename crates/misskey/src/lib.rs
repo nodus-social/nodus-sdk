@@ -203,6 +203,145 @@ impl<T: Transport> MisskeyInstance<T> {
         convert::relationship(&value, id)
             .ok_or_else(|| Error::Decode("a relation without the other account".to_owned()))
     }
+
+    async fn resolve_search_handle(
+        &self,
+        user: &str,
+        host: &str,
+        limit: usize,
+        accounts: &mut Vec<Account>,
+    ) -> bool {
+        let is_local = self
+            .base
+            .host_str()
+            .is_some_and(|own| own.eq_ignore_ascii_case(host));
+        let remote_host = if is_local {
+            Value::Null
+        } else {
+            Value::String(host.to_owned())
+        };
+        let mut resolved = false;
+        if let Ok(value) = self
+            .call(
+                "/api/users/show",
+                json!({ "username": user, "host": remote_host }),
+            )
+            .await
+        {
+            if let Some(account) = convert::account(&value) {
+                prepend_unique_account(accounts, account);
+                resolved = true;
+            }
+        }
+        if let Ok(value) = self
+            .call(
+                "/api/users/search-by-username-and-host",
+                json!({ "username": user, "host": remote_host, "limit": limit }),
+            )
+            .await
+        {
+            if let Some(items) = value.as_array() {
+                for candidate in items.iter().filter_map(convert::account) {
+                    if !accounts.iter().any(|existing| existing.id == candidate.id) {
+                        accounts.push(candidate);
+                        resolved = true;
+                    }
+                }
+            }
+        }
+        resolved
+    }
+
+    async fn resolve_search_uri(
+        &self,
+        uri: &str,
+        accounts: &mut Vec<Account>,
+        statuses: &mut Vec<Status>,
+    ) -> bool {
+        let Ok(value) = self.call("/api/ap/show", json!({ "uri": uri })).await else {
+            return false;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("User") => {
+                if let Some(account) = value.get("object").and_then(convert::account) {
+                    prepend_unique_account(accounts, account);
+                    return true;
+                }
+            }
+            Some("Note") => {
+                if let Some(status) = value.get("object").cloned().and_then(convert::status) {
+                    prepend_unique_status(statuses, status);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Parse a Misskey handle or profile URL into `(username, host)`.
+///
+/// Accepts `@user@host`, `user@host`, `acct:user@host` (case-insensitive `acct:`),
+/// and `https://{host}/@{user}` (optional trailing `/`, no query, fragment, or
+/// extra path segments). `host` is lowercased and must contain `.`; `user` must
+/// be non-empty with no whitespace or slashes.
+fn parse_misskey_handle(query: &str) -> Option<(String, String)> {
+    let trimmed = query.trim();
+    if trimmed.contains("://") {
+        let url = Url::parse(trimmed).ok()?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let path = url.path();
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let user = path.strip_prefix("/@")?;
+        if user.is_empty() || user.contains('/') || user.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let host = url.host_str()?.to_ascii_lowercase();
+        if !host.contains('.') || host.chars().any(char::is_whitespace) {
+            return None;
+        }
+        return Some((user.to_owned(), host));
+    }
+
+    let without_scheme = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acct:"))
+    {
+        &trimmed[5..]
+    } else {
+        trimmed
+    };
+    let without_at = without_scheme.strip_prefix('@').unwrap_or(without_scheme);
+    let (user, host) = without_at.split_once('@')?;
+    if user.is_empty() || user.contains('/') || user.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host.contains('@')
+        || host.contains('/')
+        || host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((user.to_owned(), host))
+}
+
+fn prepend_unique_account(accounts: &mut Vec<Account>, account: Account) {
+    accounts.retain(|existing| existing.id != account.id);
+    accounts.insert(0, account);
+}
+
+fn prepend_unique_status(statuses: &mut Vec<Status>, status: Status) {
+    statuses.retain(|existing| existing.id != status.id);
+    statuses.insert(0, status);
 }
 
 fn items_next(items: &[Value], params: &PageParams) -> Option<String> {
@@ -538,64 +677,109 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
             .collect())
     }
 
-    async fn search(&self, query: &str, _resolve: bool) -> Result<SearchResults> {
+    async fn search(&self, query: &str, resolve: bool) -> Result<SearchResults> {
         // Misskey splits what Mastodon returns in one object across three endpoints.
-        // `resolve` has no counterpart: these searches never fetch remote objects.
+        // Its text searches do not resolve handles or remote ActivityPub objects, so
+        // handle queries and `resolve` URL lookups supplement them best-effort.
         let limit = 20;
-        let notes = self
+        let handle = parse_misskey_handle(query);
+        let notes_res = self
             .call(
                 "/api/notes/search",
                 json!({ "query": query, "limit": limit }),
             )
-            .await?;
-        let users = self
+            .await;
+        let notes = if handle.is_some() {
+            notes_res.ok()
+        } else {
+            Some(notes_res?)
+        };
+        let users_res = self
             .call(
                 "/api/users/search",
                 json!({ "query": query, "limit": limit }),
             )
-            .await?;
-        let hashtags = self
+            .await;
+        let users_res = match users_res {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if handle.is_some() => Err(err),
+            Err(err) => return Err(err),
+        };
+        let hashtags_res = self
             .call(
                 "/api/hashtags/search",
                 json!({ "query": query, "limit": limit }),
             )
-            .await?;
-        Ok(SearchResults {
-            accounts: users
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(convert::account)
-                .collect(),
-            statuses: notes
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(convert::status)
-                .collect(),
-            hashtags: hashtags
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|tag| {
-                    let name = match tag {
-                        Value::String(name) => name,
-                        tag => tag.get("tag")?.as_str()?.to_owned(),
-                    };
-                    Some(Tag {
-                        id: None,
-                        name: name.trim_start_matches('#').to_owned(),
-                        url: String::new(),
-                        history: Vec::new(),
-                        following: false,
-                        statuses_count: None,
-                        following_count: None,
-                    })
+            .await;
+        let hashtags = if handle.is_some() {
+            hashtags_res.ok()
+        } else {
+            Some(hashtags_res?)
+        };
+
+        let mut accounts: Vec<Account> = users_res
+            .as_ref()
+            .ok()
+            .and_then(|value| value.as_ref())
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(convert::account)
+            .collect();
+        let mut statuses: Vec<Status> = notes
+            .as_ref()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(convert::status)
+            .collect();
+        let hashtags: Vec<Tag> = hashtags
+            .as_ref()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|tag| {
+                let name = match tag {
+                    Value::String(name) => name,
+                    tag => tag.get("tag")?.as_str()?.to_owned(),
+                };
+                Some(Tag {
+                    id: None,
+                    name: name.trim_start_matches('#').to_owned(),
+                    url: String::new(),
+                    history: Vec::new(),
+                    following: false,
+                    statuses_count: None,
+                    following_count: None,
                 })
-                .collect(),
+            })
+            .collect();
+
+        let mut handle_resolved = false;
+        if let Some((user, host)) = handle {
+            handle_resolved = self
+                .resolve_search_handle(&user, &host, limit, &mut accounts)
+                .await;
+        }
+
+        let trimmed = query.trim();
+        if resolve && !handle_resolved && trimmed.contains("://") {
+            handle_resolved = self
+                .resolve_search_uri(trimmed, &mut accounts, &mut statuses)
+                .await;
+        }
+
+        if !handle_resolved {
+            users_res?;
+        }
+
+        Ok(SearchResults {
+            accounts,
+            statuses,
+            hashtags,
         })
     }
 
@@ -886,6 +1070,145 @@ mod tests {
         let results = block_on(client.search("rust", false)).expect("search");
         assert_eq!(results.hashtags.len(), 1);
         assert_eq!(results.hashtags[0].name, "rust");
+    }
+
+    #[test]
+    fn parse_misskey_handle_supports_handles_acct_and_profile_urls() {
+        assert_eq!(
+            parse_misskey_handle("@123456seven89x@Misskey.IO"),
+            Some(("123456seven89x".to_owned(), "misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_misskey_handle("123456seven89x@misskey.io"),
+            Some(("123456seven89x".to_owned(), "misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_misskey_handle("acct:123456seven89x@misskey.io"),
+            Some(("123456seven89x".to_owned(), "misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_misskey_handle("ACCT:@123456seven89x@misskey.io"),
+            Some(("123456seven89x".to_owned(), "misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_misskey_handle("https://Misskey.IO/@123456seven89x/"),
+            Some(("123456seven89x".to_owned(), "misskey.io".to_owned()))
+        );
+        for invalid in [
+            "rust",
+            "#rust",
+            "@alice",
+            "alice@localhost",
+            "@@alice@misskey.io",
+            "alice@bob@misskey.io",
+            "ali ce@misskey.io",
+            "ali/ce@misskey.io",
+            "https://misskey.io/@alice?tab=notes",
+            "https://misskey.io/@alice#bio",
+            "https://misskey.io/@alice/notes/123",
+            "https://misskey.io/@alice//",
+            "https://misskey.io/users/alice",
+        ] {
+            assert_eq!(parse_misskey_handle(invalid), None, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn search_resolves_handle_via_users_show_and_prepends_without_duplicates() {
+        let target = json!({
+            "id": "u-target",
+            "username": "123456seven89x",
+            "host": "misskey.io"
+        });
+        let other = json!({
+            "id": "u-other",
+            "username": "someone",
+            "host": "remote.test"
+        });
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!([])),
+            ok_json(&json!([other, target])),
+            ok_json(&json!([])),
+            ok_json(&target),
+            ok_json(&json!([target, {
+                "id": "u-extra",
+                "username": "123456seven89x_alt",
+                "host": "misskey.io"
+            }])),
+        ]);
+
+        let results =
+            block_on(client.search("@123456seven89x@misskey.io", true)).expect("handle search");
+        let ids: Vec<&str> = results.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["u-target", "u-other", "u-extra"]);
+
+        let sent = requests.borrow();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[3].url, "https://misskey.example/api/users/show");
+        assert_eq!(sent[3].body["username"], json!("123456seven89x"));
+        assert_eq!(sent[3].body["host"], json!("misskey.io"));
+        assert_eq!(
+            sent[4].url,
+            "https://misskey.example/api/users/search-by-username-and-host"
+        );
+        assert_eq!(sent[4].body["username"], json!("123456seven89x"));
+        assert_eq!(sent[4].body["host"], json!("misskey.io"));
+        assert_eq!(sent[4].body["limit"], json!(20));
+    }
+
+    #[test]
+    fn search_handle_uses_null_host_for_own_domain_and_survives_users_search_error() {
+        let local_target = json!({
+            "id": "u-local",
+            "username": "alice"
+        });
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!([])),
+            misskey_error(500, "INTERNAL_ERROR", "boom"),
+            ok_json(&json!([])),
+            ok_json(&local_target),
+            ok_json(&json!([])),
+        ]);
+
+        let results = block_on(client.search("alice@MISSKEY.EXAMPLE", false)).expect("search");
+        assert_eq!(results.accounts.len(), 1);
+        assert_eq!(results.accounts[0].id, "u-local");
+
+        let sent = requests.borrow();
+        assert_eq!(sent[3].url, "https://misskey.example/api/users/show");
+        assert_eq!(sent[3].body["username"], json!("alice"));
+        assert_eq!(sent[3].body["host"], Value::Null);
+        assert_eq!(
+            sent[4].url,
+            "https://misskey.example/api/users/search-by-username-and-host"
+        );
+        assert_eq!(sent[4].body["host"], Value::Null);
+    }
+
+    #[test]
+    fn search_resolves_remote_note_and_user_urls_via_ap_show() {
+        let (client, requests) = instance_with(vec![
+            ok_json(&json!([])),
+            ok_json(&json!([])),
+            ok_json(&json!([])),
+            ok_json(&json!({
+                "type": "Note",
+                "object": sample_note("ap-note-1")
+            })),
+        ]);
+
+        let results = block_on(client.search("https://misskey.io/notes/ap-note-1", true))
+            .expect("note url search");
+        assert_eq!(results.statuses.len(), 1);
+        assert_eq!(results.statuses[0].id, "ap-note-1");
+
+        let sent = requests.borrow();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3].url, "https://misskey.example/api/ap/show");
+        assert_eq!(
+            sent[3].body["uri"],
+            json!("https://misskey.io/notes/ap-note-1")
+        );
     }
 
     #[test]

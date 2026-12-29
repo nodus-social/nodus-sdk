@@ -289,7 +289,7 @@ impl<T: Transport> StatusActions for MastodonInstance<T> {
     async fn attend(
         &self,
         id: &str,
-        attendance: nodus_client_core::model::Attendance,
+        attendance: Option<nodus_client_core::model::Attendance>,
     ) -> Result<Status> {
         StatusActions::attend(&self.0, id, attendance).await
     }

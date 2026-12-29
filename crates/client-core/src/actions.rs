@@ -77,11 +77,11 @@ pub trait StatusActions {
         choices: &[usize],
     ) -> impl Future<Output = Result<Poll, Self::Error>>;
 
-    /// Sets the signed-in account's attendance answer for an event status.
+    /// Sets or clears the signed-in account's attendance answer for an event status.
     fn attend(
         &self,
         id: &str,
-        attendance: Attendance,
+        attendance: Option<Attendance>,
     ) -> impl Future<Output = Result<Status, Self::Error>>;
 
     /// The edit history, oldest first.
