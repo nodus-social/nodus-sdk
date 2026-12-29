@@ -802,6 +802,7 @@ mod tests {
             reblog: None,
             quote: None,
             in_reply_to_id: reply.then(|| "parent".to_owned()),
+            group_id: None,
             emojis: Vec::new(),
             url: None,
             sensitive: false,

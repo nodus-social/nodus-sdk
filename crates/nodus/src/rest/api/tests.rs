@@ -599,6 +599,7 @@ fn edit_status_sends_all_draft_fields_and_clears_cw_and_sensitive() {
         language: Some("de".to_owned()),
         place: None,
         event: None,
+        group_id: None,
     };
     block_on(instance.edit_status("10", &full_draft)).expect("edit_status full");
 
@@ -648,6 +649,7 @@ fn schedule_sends_language_poll_and_idempotency_key() {
         language: Some("fr".to_owned()),
         place: None,
         event: None,
+        group_id: None,
     };
 
     block_on(instance.schedule(&draft, "2026-12-01T12:00:00Z")).expect("schedule");
@@ -683,6 +685,7 @@ fn post_status_sends_draft_fields_and_idempotency_key() {
         language: Some("en".to_owned()),
         place: None,
         event: None,
+        group_id: None,
     };
 
     block_on(instance.post_status(&draft)).expect("post_status");
@@ -721,6 +724,7 @@ fn post_status_sends_place_and_event_as_json() {
             start_time: "2026-12-01T18:00:00Z".to_owned(),
             end_time: Some("2026-12-01T21:00:00Z".to_owned()),
         }),
+        group_id: None,
     };
 
     block_on(instance.post_status(&draft)).expect("post_status with place and event");
@@ -741,6 +745,35 @@ fn post_status_sends_place_and_event_as_json() {
     assert_eq!(body["event"]["start_time"], "2026-12-01T18:00:00Z");
     assert_eq!(body["event"]["end_time"], "2026-12-01T21:00:00Z");
     assert!(body.get("language").is_none(), "{body}");
+}
+
+#[test]
+fn post_status_sends_group_id_as_json() {
+    let (instance, requests) = instance_with(vec![ok_json(MINIMAL_STATUS_JSON)]);
+    let draft = Draft {
+        text: "group post".to_owned(),
+        visibility: Visibility::Private,
+        in_reply_to_id: None,
+        idempotency_key: Some("group-1".to_owned()),
+        media_ids: Vec::new(),
+        spoiler_text: String::new(),
+        sensitive: false,
+        poll: None,
+        language: None,
+        place: None,
+        event: None,
+        group_id: Some("g1".to_owned()),
+    };
+
+    block_on(instance.post_status(&draft)).expect("post_status with group");
+
+    let recorded = requests.borrow();
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].header("content-type"), Some("application/json"));
+    let body = request_json(&recorded[0]);
+    assert_eq!(body["group_id"], "g1");
+    assert_eq!(body["visibility"], "private");
+    assert_eq!(recorded[0].header("Idempotency-Key"), Some("group-1"));
 }
 
 #[test]

@@ -163,6 +163,7 @@ pub fn status(value: Value) -> Option<Status> {
         reblog: renote.map(Box::new),
         quote: None,
         in_reply_to_id: string(&value, "replyId"),
+        group_id: None,
         emojis,
         url: value.get("url").and_then(Value::as_str).map(str::to_owned),
         sensitive: files.iter().any(|media| media.sensitive),

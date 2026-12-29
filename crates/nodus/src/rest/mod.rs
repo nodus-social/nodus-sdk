@@ -389,6 +389,12 @@ impl HasId for List {
     }
 }
 
+impl HasId for crate::model::GroupChannelMessage {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// Encodes a form body and its content type.
 ///
 /// Shared by `post_form`, `put_form` and the two endpoints that send a repeated key

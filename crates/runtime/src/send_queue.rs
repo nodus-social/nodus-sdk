@@ -433,6 +433,7 @@ mod tests {
             reblog: None,
             quote: None,
             in_reply_to_id: None,
+            group_id: None,
             emojis: Vec::new(),
             url: None,
             sensitive: false,
@@ -765,6 +766,7 @@ mod tests {
             language: None,
             place: None,
             event: None,
+            group_id: None,
         })))
         .expect("enqueue");
         assert_eq!(sdk.send_queue().local_echoes(&account()).len(), 1);
@@ -821,6 +823,7 @@ mod tests {
                     language: None,
                     place: None,
                     event: None,
+                    group_id: None,
                 }),
                 created_at: 10,
                 status: LocalEchoStatus::Pending,
@@ -867,6 +870,7 @@ mod tests {
                 language: None,
                 place: None,
                 event: None,
+                group_id: None,
             }),
             created_at: 100,
             status: LocalEchoStatus::Pending,
@@ -910,6 +914,7 @@ mod tests {
             reblog: None,
             quote: None,
             in_reply_to_id: None,
+            group_id: None,
             emojis: Vec::new(),
             url: None,
             sensitive: false,

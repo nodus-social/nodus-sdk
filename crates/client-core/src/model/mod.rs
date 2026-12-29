@@ -10,6 +10,7 @@ mod admin;
 mod card;
 mod discovery;
 mod filter;
+mod groups;
 mod highlights;
 mod instance;
 mod interaction;
@@ -36,6 +37,10 @@ pub use discovery::{Suggestion, TrendingLink};
 pub use filter::{
     Filter, FilterAction, FilterContext, FilterDraft, FilterKeyword, FilterV1, FilterV1Draft,
     Verdict, judge,
+};
+pub use groups::{
+    ChannelDraft, GroupChannel, GroupChannelMessage, GroupDraft, GroupDto, GroupMember, GroupPatch,
+    GroupRole, GroupVisibility,
 };
 pub use highlights::{FeaturedTag, Rule};
 pub use instance::{
@@ -510,6 +515,9 @@ pub struct Post {
     /// The status this one replies to.
     #[serde(default)]
     pub in_reply_to_id: Option<String>,
+    /// The group this status was posted to, when it belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     /// Emoji used in the content.
     #[serde(default)]
     pub emojis: Vec<CustomEmoji>,
@@ -781,6 +789,9 @@ pub struct Draft {
     /// Event metadata to attach, when the post plans one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventDraft>,
+    /// Group to post into, when the post belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 /// A language an instance publishes in.
@@ -853,6 +864,7 @@ impl Draft {
             language: None,
             place: None,
             event: None,
+            group_id: None,
         }
     }
 

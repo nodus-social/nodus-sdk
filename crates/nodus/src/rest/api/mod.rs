@@ -4,6 +4,7 @@ mod actions;
 mod admin;
 mod filters;
 mod filters_v1;
+mod groups;
 mod highlights;
 mod markers;
 mod meta;
@@ -259,6 +260,9 @@ pub(super) fn status_form(draft: &Draft, for_edit: bool) -> Vec<(&'static str, S
     } else if draft.sensitive {
         form.push(("sensitive", "true".to_owned()));
     }
+    if !for_edit && let Some(group_id) = draft.group_id.as_ref() {
+        form.push(("group_id", group_id.clone()));
+    }
     if let Some(poll) = &draft.poll {
         // The wire shape is `poll[options][]`, repeated; an option that is only spaces
         // is dropped here rather than sent, because the instance rejects the whole post.
@@ -286,7 +290,7 @@ pub(super) fn status_form(draft: &Draft, for_edit: bool) -> Vec<(&'static str, S
 /// bracket form cannot spell without a matching parser on the other end, so a draft that
 /// carries either goes as JSON.
 pub(super) fn status_uses_json(draft: &Draft) -> bool {
-    draft.place.is_some() || draft.event.is_some()
+    draft.place.is_some() || draft.event.is_some() || draft.group_id.is_some()
 }
 
 /// The JSON body for a draft carrying `place` and/or `event`.
@@ -308,6 +312,8 @@ struct StatusJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     event: Option<&'a EventDraft>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    group_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     scheduled_at: Option<&'a str>,
 }
 
@@ -323,6 +329,7 @@ pub(super) fn status_json(draft: &Draft, scheduled_at: Option<&str>) -> Result<V
         poll: draft.poll.as_ref(),
         place: draft.place.as_ref(),
         event: draft.event.as_ref(),
+        group_id: draft.group_id.as_deref(),
         scheduled_at,
     };
     serde_json::to_vec(&body).map_err(|error| Error::Transport(format!("status body: {error}")))

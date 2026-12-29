@@ -324,6 +324,7 @@ impl SendQueueState {
                     reblog: None,
                     quote: None,
                     in_reply_to_id: draft.in_reply_to_id.clone(),
+                    group_id: draft.group_id.clone(),
                     emojis: Vec::new(),
                     url: None,
                     sensitive: draft.sensitive,
@@ -408,6 +409,7 @@ mod tests {
             language: Some("en".to_owned()),
             place: None,
             event: None,
+            group_id: None,
         };
         q.enqueue(QueuedItem {
             txn_id: "txn-1".to_owned(),

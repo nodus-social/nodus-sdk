@@ -23,14 +23,15 @@ use core::future::Future;
 use crate::model::{
     Account, AccountAlias, AccountDetail, AccountNote, AdminAccount, AdminAccountQuery, AdminAlert,
     AdminMeasure, AdminMeta, AdminOverview, Announcement, AnnouncementDraft, AssetUpload,
-    Attendance, AuditEntry, AuditFilter, AuthSession, Conversation, CustomEmoji, DomainAllow,
-    DomainBlock, DomainBlockDraft, DomainImportOutcome, DomainSeverity, Draft, EmailDomainBlock,
-    FeaturedTag, Filter, FilterDraft, FilterV1, FilterV1Draft, FlagState, HistoryEntry,
-    InstanceInfo, Language, List, LocalId, MarkerTimeline, MarkerUpdate, Markers, MediaAttachment,
-    ModerationAction, NewScanner, NodeLog, Page, PageParams, Poll, Preferences, PreferencesPatch,
-    Relationship, Report, ReportDraft, ReportFilter, ReportState, Rule, Scan, ScanFlag,
-    ScanRequest, ScanSeverity, Scanner, ScannerAsset, ScannerRule, ScheduledStatus, SearchResults,
-    Status, Suggestion, Tag, Topology, TrendingLink, TriggerOutcome, WarningPreset,
+    Attendance, AuditEntry, AuditFilter, AuthSession, ChannelDraft, Conversation, CustomEmoji,
+    DomainAllow, DomainBlock, DomainBlockDraft, DomainImportOutcome, DomainSeverity, Draft,
+    EmailDomainBlock, FeaturedTag, Filter, FilterDraft, FilterV1, FilterV1Draft, FlagState,
+    GroupChannel, GroupChannelMessage, GroupDraft, GroupDto, GroupMember, GroupPatch, GroupRole,
+    HistoryEntry, InstanceInfo, Language, List, LocalId, MarkerTimeline, MarkerUpdate, Markers,
+    MediaAttachment, ModerationAction, NewScanner, NodeLog, Page, PageParams, Poll, Preferences,
+    PreferencesPatch, Relationship, Report, ReportDraft, ReportFilter, ReportState, Rule, Scan,
+    ScanFlag, ScanRequest, ScanSeverity, Scanner, ScannerAsset, ScannerRule, ScheduledStatus,
+    SearchResults, Status, Suggestion, Tag, Topology, TrendingLink, TriggerOutcome, WarningPreset,
 };
 
 /// Things done to a status.
@@ -1041,4 +1042,108 @@ pub trait ScheduleActions {
 
     /// Cancels a queued post.
     fn cancel_scheduled(&self, id: &str) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
+/// Groups: membership, roles, posts and channels.
+///
+/// A group is an instance-local space that owns its members, its posts (statuses carrying
+/// a `group_id`) and its channels. The contract is Nodus-first: transports that do not
+/// understand `/api/v1/groups` simply do not implement this trait.
+pub trait GroupActions {
+    /// Error type of the transport.
+    type Error: Debug;
+
+    /// The groups this account can see.
+    fn groups(&self) -> impl Future<Output = Result<Vec<GroupDto>, Self::Error>>;
+
+    /// One group by id.
+    fn group(&self, id: &str) -> impl Future<Output = Result<GroupDto, Self::Error>>;
+
+    /// Creates a group.
+    fn create_group(
+        &self,
+        draft: &GroupDraft,
+    ) -> impl Future<Output = Result<GroupDto, Self::Error>>;
+
+    /// Updates a group's name, description or visibility.
+    fn update_group(
+        &self,
+        id: &str,
+        patch: &GroupPatch,
+    ) -> impl Future<Output = Result<GroupDto, Self::Error>>;
+
+    /// Deletes a group the account owns.
+    fn delete_group(&self, id: &str) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// The members of a group, with their roles.
+    fn group_members(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Vec<GroupMember>, Self::Error>>;
+
+    /// Adds an account to a group, optionally with a role.
+    fn add_group_member(
+        &self,
+        group_id: &str,
+        account_id: &str,
+        role: Option<GroupRole>,
+    ) -> impl Future<Output = Result<GroupMember, Self::Error>>;
+
+    /// Changes one member's role.
+    fn update_group_member(
+        &self,
+        group_id: &str,
+        account_id: &str,
+        role: GroupRole,
+    ) -> impl Future<Output = Result<GroupMember, Self::Error>>;
+
+    /// Removes an account from a group.
+    fn remove_group_member(
+        &self,
+        group_id: &str,
+        account_id: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// A page of the group's statuses, newest first.
+    fn group_statuses(
+        &self,
+        id: &str,
+        params: PageParams,
+    ) -> impl Future<Output = Result<Page<Status>, Self::Error>>;
+
+    /// The group's channels.
+    fn group_channels(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Vec<GroupChannel>, Self::Error>>;
+
+    /// Creates a channel inside a group.
+    fn create_group_channel(
+        &self,
+        group_id: &str,
+        draft: &ChannelDraft,
+    ) -> impl Future<Output = Result<GroupChannel, Self::Error>>;
+
+    /// Deletes a channel.
+    fn delete_group_channel(
+        &self,
+        group_id: &str,
+        channel_id: &str,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// A page of messages in one channel, newest first.
+    fn group_channel_messages(
+        &self,
+        group_id: &str,
+        channel_id: &str,
+        params: PageParams,
+    ) -> impl Future<Output = Result<Page<GroupChannelMessage>, Self::Error>>;
+
+    /// Posts a message into one channel.
+    fn post_group_channel_message(
+        &self,
+        group_id: &str,
+        channel_id: &str,
+        content: &str,
+    ) -> impl Future<Output = Result<GroupChannelMessage, Self::Error>>;
 }
