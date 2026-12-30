@@ -1,7 +1,7 @@
 //! The SDK itself: one generic state machine over three ports.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use web_time::Instant;
 
@@ -17,6 +17,7 @@ use nodus_client_core::model::{
 use nodus_client_core::{InstanceApi, StreamKind};
 use nodus_persist::{CacheKey, Persistence};
 use nodus_protocol::Capabilities;
+use nodus_state::merge::{Freshness, merge_account, merge_status};
 use nodus_state::page::{PageEntry, PageItems, PageKind, PaginationState};
 use nodus_state::{
     AppState, CacheLimits, CacheStats, Command, LruIndex, Session, StreamState, Timeline,
@@ -85,6 +86,10 @@ pub struct Sdk<I, P, C> {
     page_lru: RefCell<LruIndex<PageKind>>,
     status_lru: RefCell<LruIndex<String>>,
     account_lru: RefCell<LruIndex<String>>,
+    /// Freshness stamps for applied statuses, when the source carried one.
+    status_stamps: RefCell<HashMap<String, i64>>,
+    /// Freshness stamps for applied accounts, when the source carried one.
+    account_stamps: RefCell<HashMap<String, i64>>,
     in_flight_pages: RefCell<HashSet<(PageKind, Option<String>)>>,
     in_flight_timelines: RefCell<HashSet<(TimelineKey, Option<String>)>>,
     pub(crate) send_seq: Cell<u64>,
@@ -136,6 +141,8 @@ impl<I, P, C> Sdk<I, P, C> {
             page_lru: RefCell::new(LruIndex::default()),
             status_lru: RefCell::new(LruIndex::default()),
             account_lru: RefCell::new(LruIndex::default()),
+            status_stamps: RefCell::new(HashMap::new()),
+            account_stamps: RefCell::new(HashMap::new()),
             in_flight_pages: RefCell::new(HashSet::new()),
             in_flight_timelines: RefCell::new(HashSet::new()),
             send_seq: Cell::new(0),
@@ -187,6 +194,9 @@ where
     }
 
     /// Replaces or extends one page. Extending keeps the order a screen already drew.
+    ///
+    /// An older source (a cache restore or a stale continuation) never replaces a fresher
+    /// page already in memory; only a newer fetch can do that.
     fn store_page(
         &self,
         kind: PageKind,
@@ -205,11 +215,192 @@ where
             };
             if append && entry.items.same_shape(&older.items) {
                 entry.append(older);
-            } else {
-                *entry = older;
+                return;
             }
+            if entry.fetched_at.is_some_and(|held_at| fetched_at < held_at) {
+                return;
+            }
+            *entry = older;
         });
         self.evict_caches();
+    }
+
+    /// Applies fresh statuses through the canonical merge pipeline.
+    ///
+    /// Every status path — timelines, pages, stream events, and seed hydration — funnels
+    /// through here so embedded authors, nested boosts/quotes, and duplicate ids share one
+    /// non-destructive merge rule.
+    pub fn apply_statuses(&self, statuses: Vec<Status>) {
+        self.apply_statuses_inner(statuses, Freshness::Live, None);
+    }
+
+    /// Applies fresh accounts through the canonical merge pipeline.
+    pub fn apply_accounts(&self, accounts: Vec<Account>) {
+        self.apply_accounts_inner(accounts, Freshness::Live, None);
+    }
+
+    /// Applies statuses from an older or cached source: only missing entities and fields fill in.
+    pub fn apply_cached_statuses(&self, statuses: Vec<Status>, fetched_at: Option<i64>) {
+        self.apply_statuses_inner(statuses, Freshness::Cache, fetched_at);
+    }
+
+    /// Applies accounts from an older or cached source without overwriting richer held data.
+    pub fn apply_cached_accounts(&self, accounts: Vec<Account>, fetched_at: Option<i64>) {
+        self.apply_accounts_inner(accounts, Freshness::Cache, fetched_at);
+    }
+
+    /// Applies one non-timeline page: embedded entities are absorbed first, then the page is
+    /// replaced or appended with freshness in mind.
+    pub fn apply_page(
+        &self,
+        kind: PageKind,
+        items: PageItems,
+        cursor: Option<String>,
+        append: bool,
+        fetched_at: i64,
+    ) {
+        self.dispatch(Command::PageLoaded {
+            kind,
+            items,
+            cursor,
+            append,
+            fetched_at,
+        });
+    }
+
+    /// Applies one timeline page: statuses merge first, then the timeline page is stored.
+    ///
+    /// `fetched_at` is the source freshness stamp; an older page never replaces a newer
+    /// held timeline, and an append keeps the already-drawn order and drops duplicates.
+    pub fn apply_timeline_page(
+        &self,
+        which: Timeline,
+        tag: Option<String>,
+        statuses: Vec<Status>,
+        cursor: Option<String>,
+        fetched_at: i64,
+        append: bool,
+    ) -> TimelinePage {
+        let page = TimelinePage {
+            status_ids: statuses.iter().map(|status| status.id.clone()).collect(),
+            max_id: cursor,
+            gaps: Vec::new(),
+            fetched_at: Some(fetched_at),
+        };
+        self.state.batch(|| {
+            self.apply_statuses_inner(statuses, Freshness::Live, Some(fetched_at));
+            self.dispatch(Command::TimelineLoaded {
+                which,
+                tag,
+                page: page.clone(),
+                append,
+            });
+        });
+        page
+    }
+
+    fn apply_accounts_inner(
+        &self,
+        accounts: Vec<Account>,
+        freshness: Freshness,
+        source_at: Option<i64>,
+    ) {
+        if accounts.is_empty() {
+            return;
+        }
+        self.state.batch(|| {
+            {
+                let mut lru = self.account_lru.borrow_mut();
+                for account in &accounts {
+                    lru.touch(account.id.clone());
+                }
+            }
+            {
+                let mut stamps = self.account_stamps.borrow_mut();
+                self.state.accounts.update(|held| {
+                    for account in accounts {
+                        let id = account.id.clone();
+                        let effective =
+                            effective_freshness(freshness, source_at, stamps.get(&id).copied());
+                        let next = match held.get(&id) {
+                            Some(existing) => merge_account(existing.clone(), account, effective),
+                            None => account,
+                        };
+                        held.insert(id.clone(), next);
+                        if let Some(at) = source_at {
+                            stamps
+                                .entry(id)
+                                .and_modify(|previous| *previous = (*previous).max(at))
+                                .or_insert(at);
+                        }
+                    }
+                });
+            }
+            self.evict_caches();
+        });
+    }
+
+    fn apply_statuses_inner(
+        &self,
+        statuses: Vec<Status>,
+        freshness: Freshness,
+        source_at: Option<i64>,
+    ) {
+        if statuses.is_empty() {
+            return;
+        }
+        self.state.batch(|| {
+            let mut accounts = Vec::new();
+            for status in &statuses {
+                push_status_accounts_bounded(status, &mut accounts, 0);
+            }
+            if !accounts.is_empty() {
+                self.apply_accounts_inner(accounts, freshness, source_at);
+            }
+            {
+                let mut lru = self.status_lru.borrow_mut();
+                for status in &statuses {
+                    lru.touch(status.id.clone());
+                }
+            }
+            {
+                let mut stamps = self.status_stamps.borrow_mut();
+                self.state.accounts.with(|accounts| {
+                    self.state.statuses.update(|held| {
+                        for status in statuses {
+                            let _ = resolve_status_tree(
+                                held,
+                                accounts,
+                                status,
+                                freshness,
+                                source_at,
+                                &mut stamps,
+                                0,
+                            );
+                        }
+                    });
+                });
+            }
+            self.evict_caches();
+        });
+    }
+
+    fn merge_timeline_head_inner(
+        &self,
+        which: Timeline,
+        tag: Option<String>,
+        page: TimelinePage,
+    ) -> Option<nodus_state::GapToken> {
+        let mut created = None;
+        self.state.timelines.update(|timelines| {
+            let key = (which, tag);
+            if let Some(held) = timelines.get_mut(&key) {
+                created = held.merge_head(page);
+            } else {
+                timelines.insert(key, page);
+            }
+        });
+        created
     }
 
     #[allow(clippy::too_many_lines)]
@@ -393,50 +584,62 @@ where
     }
 
     /// Upserts statuses along with every embedded author account (including boosted authors).
-    pub(crate) fn upsert_entities(&self, statuses: Vec<Status>, mut accounts: Vec<Account>) {
-        for status in &statuses {
-            push_status_accounts(status, &mut accounts);
-        }
-        if !accounts.is_empty() {
-            self.dispatch(Command::AccountsUpserted { accounts });
-        }
-        if !statuses.is_empty() {
-            self.dispatch(Command::StatusesUpserted { statuses });
-        }
+    pub(crate) fn upsert_entities(&self, statuses: Vec<Status>, accounts: Vec<Account>) {
+        self.state.batch(|| {
+            if !accounts.is_empty() {
+                self.apply_accounts_inner(accounts, Freshness::Live, None);
+            }
+            if !statuses.is_empty() {
+                self.apply_statuses_inner(statuses, Freshness::Live, None);
+            }
+        });
     }
 
     /// Copies the statuses and accounts a page brought into the entity store.
     ///
     /// A search result and a follower list then show the same status the timeline shows,
     /// with the same favourite count, instead of a second copy taken at another moment.
-    fn absorb(&self, items: &PageItems) {
+    fn absorb_with(&self, items: &PageItems, freshness: Freshness, source_at: Option<i64>) {
         match items {
-            PageItems::Statuses(statuses) => self.upsert_entities(statuses.clone(), Vec::new()),
-            PageItems::Accounts(accounts) => self.upsert_entities(Vec::new(), accounts.clone()),
+            PageItems::Statuses(statuses) => {
+                self.apply_statuses_inner(statuses.clone(), freshness, source_at);
+            }
+            PageItems::Accounts(accounts) => {
+                self.apply_accounts_inner(accounts.clone(), freshness, source_at);
+            }
             PageItems::Notifications(notifications) => {
-                let statuses = notifications
-                    .iter()
-                    .filter_map(|note| note.status.clone())
-                    .collect();
                 let accounts = notifications
                     .iter()
                     .map(|note| note.account.clone())
                     .collect();
-                self.upsert_entities(statuses, accounts);
+                let statuses = notifications
+                    .iter()
+                    .filter_map(|note| note.status.clone())
+                    .collect();
+                self.state.batch(|| {
+                    self.apply_accounts_inner(accounts, freshness, source_at);
+                    self.apply_statuses_inner(statuses, freshness, source_at);
+                });
             }
             PageItems::Conversations(conversations) => {
-                let statuses = conversations
-                    .iter()
-                    .filter_map(|conv| conv.last_status.clone())
-                    .collect();
                 let accounts = conversations
                     .iter()
                     .flat_map(|conv| conv.accounts.iter().cloned())
                     .collect();
-                self.upsert_entities(statuses, accounts);
+                let statuses = conversations
+                    .iter()
+                    .filter_map(|conv| conv.last_status.clone())
+                    .collect();
+                self.state.batch(|| {
+                    self.apply_accounts_inner(accounts, freshness, source_at);
+                    self.apply_statuses_inner(statuses, freshness, source_at);
+                });
             }
             PageItems::Search(results) => {
-                self.upsert_entities(results.statuses.clone(), results.accounts.clone());
+                self.state.batch(|| {
+                    self.apply_accounts_inner(results.accounts.clone(), freshness, source_at);
+                    self.apply_statuses_inner(results.statuses.clone(), freshness, source_at);
+                });
             }
             PageItems::Empty
             | PageItems::Scheduled(_)
@@ -487,6 +690,8 @@ where
         self.page_lru.borrow_mut().clear();
         self.status_lru.borrow_mut().clear();
         self.account_lru.borrow_mut().clear();
+        self.status_stamps.borrow_mut().clear();
+        self.account_stamps.borrow_mut().clear();
         self.in_flight_pages.borrow_mut().clear();
         self.in_flight_timelines.borrow_mut().clear();
         self.flushing_send_queue.set(false);
@@ -557,7 +762,21 @@ where
                 cursor,
                 append,
                 fetched_at,
-            } => self.store_page(kind, items, cursor, append, fetched_at),
+            } => {
+                let held_at = self
+                    .state
+                    .pages
+                    .with(|pages| pages.get(&kind).and_then(|entry| entry.fetched_at));
+                let freshness = if append || held_at.is_some_and(|at| fetched_at < at) {
+                    Freshness::Cache
+                } else {
+                    Freshness::Live
+                };
+                self.state.batch(|| {
+                    self.absorb_with(&items, freshness, Some(fetched_at));
+                    self.store_page(kind, items, cursor, append, fetched_at);
+                });
+            }
 
             Command::TimelineLoaded {
                 which,
@@ -573,18 +792,19 @@ where
                             return;
                         }
                     }
+                    let older_source = timelines
+                        .get(&key)
+                        .and_then(|held| held.fetched_at)
+                        .zip(page.fetched_at)
+                        .is_some_and(|(held_at, incoming_at)| incoming_at < held_at);
+                    if older_source {
+                        return;
+                    }
                     timelines.insert(key, page);
                 });
             }
             Command::TimelineHeadMerged { which, tag, page } => {
-                self.state.timelines.update(|timelines| {
-                    let key = (which, tag);
-                    if let Some(held) = timelines.get_mut(&key) {
-                        held.merge_head(page);
-                    } else {
-                        timelines.insert(key, page);
-                    }
-                });
+                let _ = self.merge_timeline_head_inner(which, tag, page);
             }
             Command::TimelineGapFilled {
                 which,
@@ -611,21 +831,10 @@ where
                 });
             }
             Command::StatusesUpserted { statuses } => {
-                self.upsert_status_trees(statuses);
+                self.apply_statuses_inner(statuses, Freshness::Live, None);
             }
             Command::AccountsUpserted { accounts } => {
-                {
-                    let mut lru = self.account_lru.borrow_mut();
-                    for account in &accounts {
-                        lru.touch(account.id.clone());
-                    }
-                }
-                self.state.accounts.update(|held| {
-                    for account in accounts {
-                        held.insert(account.id.clone(), account);
-                    }
-                });
-                self.evict_caches();
+                self.apply_accounts_inner(accounts, Freshness::Live, None);
             }
             Command::StatusRemoved(id) => self.remove_status(&id),
             Command::PaginationChanged { kind, state } => {
@@ -638,78 +847,93 @@ where
             }
         }
     }
-
-    fn upsert_status_trees(&self, statuses: Vec<Status>) {
-        self.state.batch(|| {
-            let mut accounts = Vec::new();
-            for status in &statuses {
-                push_status_accounts_bounded(status, &mut accounts, 0);
-            }
-            if !accounts.is_empty() {
-                {
-                    let mut lru = self.account_lru.borrow_mut();
-                    for account in &accounts {
-                        lru.touch(account.id.clone());
-                    }
-                }
-                self.state.accounts.update(|held| {
-                    for account in accounts {
-                        held.entry(account.id.clone()).or_insert(account);
-                    }
-                });
-            }
-            {
-                let mut lru = self.status_lru.borrow_mut();
-                for status in &statuses {
-                    lru.touch(status.id.clone());
-                }
-            }
-            self.state.statuses.update(|held| {
-                for status in statuses {
-                    insert_status_tree(held, status, 0);
-                }
-            });
-            self.evict_caches();
-        });
-    }
 }
 
 const MAX_EMBEDDED_DEPTH: u8 = 3;
 
-fn insert_status_tree(
-    held: &mut std::collections::HashMap<String, Status>,
-    status: Status,
-    depth: u8,
-) {
-    if depth < MAX_EMBEDDED_DEPTH {
-        if let Some(reblog) = status.reblog.as_deref() {
-            insert_status_tree(held, reblog.clone(), depth + 1);
-        }
-        if let Some(quote) = status.quote.as_deref() {
-            insert_quote_tree(held, quote.clone(), depth + 1);
-        }
+/// Whether a source stamp makes an otherwise live update older than what is held.
+fn effective_freshness(
+    requested: Freshness,
+    source_at: Option<i64>,
+    existing_at: Option<i64>,
+) -> Freshness {
+    if requested == Freshness::Cache {
+        return Freshness::Cache;
     }
-    held.insert(status.id.clone(), status);
+    match (source_at, existing_at) {
+        (Some(source), Some(existing)) if source < existing => Freshness::Cache,
+        _ => Freshness::Live,
+    }
 }
 
-fn insert_quote_tree(
-    held: &mut std::collections::HashMap<String, Status>,
-    status: Status,
-    depth: u8,
-) {
-    if depth < MAX_EMBEDDED_DEPTH {
-        if let Some(reblog) = status.reblog.as_deref() {
-            insert_quote_tree(held, reblog.clone(), depth + 1);
-        }
-        if let Some(quote) = status.quote.as_deref() {
-            insert_quote_tree(held, quote.clone(), depth + 1);
-        }
+fn record_stamp(stamps: &mut HashMap<String, i64>, id: &str, source_at: Option<i64>) {
+    if let Some(at) = source_at {
+        stamps
+            .entry(id.to_owned())
+            .and_modify(|previous| *previous = (*previous).max(at))
+            .or_insert(at);
     }
-    held.entry(status.id.clone()).or_insert(status);
 }
 
-fn push_status_accounts(status: &Status, accounts: &mut Vec<Account>) {
-    push_status_accounts_bounded(status, accounts, 0);
+fn sync_status_accounts(status: &mut Status, accounts: &HashMap<String, Account>, depth: u8) {
+    if let Some(stored) = accounts.get(&status.account.id) {
+        status.account = stored.clone();
+    }
+    if depth >= MAX_EMBEDDED_DEPTH {
+        return;
+    }
+    if let Some(reblog) = status.reblog.as_deref_mut() {
+        sync_status_accounts(reblog, accounts, depth + 1);
+    }
+    if let Some(quote) = status.quote.as_deref_mut() {
+        sync_status_accounts(quote, accounts, depth + 1);
+    }
+}
+
+fn resolve_status_tree(
+    held: &mut HashMap<String, Status>,
+    accounts: &HashMap<String, Account>,
+    mut status: Status,
+    freshness: Freshness,
+    source_at: Option<i64>,
+    stamps: &mut HashMap<String, i64>,
+    depth: u8,
+) -> Status {
+    if depth < MAX_EMBEDDED_DEPTH {
+        if let Some(reblog) = status.reblog.take() {
+            status.reblog = Some(Box::new(resolve_status_tree(
+                held,
+                accounts,
+                *reblog,
+                freshness,
+                source_at,
+                stamps,
+                depth + 1,
+            )));
+        }
+        if let Some(quote) = status.quote.take() {
+            status.quote = Some(Box::new(resolve_status_tree(
+                held,
+                accounts,
+                *quote,
+                freshness,
+                source_at,
+                stamps,
+                depth + 1,
+            )));
+        }
+    }
+    sync_status_accounts(&mut status, accounts, 0);
+    let id = status.id.clone();
+    let effective = effective_freshness(freshness, source_at, stamps.get(&id).copied());
+    let mut merged = match held.get(&id) {
+        Some(existing) => merge_status(existing.clone(), status, effective),
+        None => status,
+    };
+    sync_status_accounts(&mut merged, accounts, 0);
+    held.insert(id.clone(), merged.clone());
+    record_stamp(stamps, &id, source_at);
+    merged
 }
 
 fn push_status_accounts_bounded(status: &Status, accounts: &mut Vec<Account>, depth: u8) {
@@ -862,31 +1086,29 @@ where
         }
         .map_err(SdkError::Instance)?;
 
+        let fetched_at = self.clock.now_unix_millis();
         let timeline_page = TimelinePage {
             status_ids: page.items.iter().map(|status| status.id.clone()).collect(),
-            max_id: page.next_max_id,
+            max_id: page.next_max_id.clone(),
             gaps: Vec::new(),
-            fetched_at: Some(self.clock.now_unix_millis()),
+            fetched_at: Some(fetched_at),
         };
         if self.session_epoch.get() != epoch {
             return Ok(timeline_page);
         }
 
-        // One batched write for entities + page so subscribers fire once per handle.
-        self.state.batch(|| {
-            self.upsert_entities(page.items, Vec::new());
-
-            let (which, tag) = request.key();
-            self.dispatch(Command::TimelineLoaded {
-                which,
-                tag,
-                page: timeline_page.clone(),
-                // A cursor means "older than what I hold", so it extends the page; no
-                // cursor means "the newest", so it replaces.
-                append: cursor.is_some(),
-            });
-        });
-        Ok(timeline_page)
+        let (which, tag) = request.key();
+        // A cursor means "older than what I hold", so it extends the page; no cursor means
+        // "the newest", so it replaces. The unified pipeline upserts entities and page in
+        // one batch so subscribers fire once per handle.
+        Ok(self.apply_timeline_page(
+            which,
+            tag,
+            page.items,
+            page.next_max_id,
+            fetched_at,
+            cursor.is_some(),
+        ))
     }
 
     /// Refreshes the newest page of a timeline and merges it into held history,
@@ -916,25 +1138,17 @@ where
         if self.session_epoch.get() != epoch {
             return Ok(None);
         }
+        let fetched_at = self.clock.now_unix_millis();
         let timeline_page = TimelinePage {
             status_ids: page.items.iter().map(|status| status.id.clone()).collect(),
-            max_id: page.next_max_id,
+            max_id: page.next_max_id.clone(),
             gaps: Vec::new(),
-            fetched_at: Some(self.clock.now_unix_millis()),
+            fetched_at: Some(fetched_at),
         };
         let (which, tag) = request.key();
         let gap = self.state.batch(|| {
-            self.upsert_entities(page.items, Vec::new());
-            let mut created = None;
-            self.state.timelines.update(|timelines| {
-                let key = (which, tag);
-                if let Some(held) = timelines.get_mut(&key) {
-                    created = held.merge_head(timeline_page);
-                } else {
-                    timelines.insert(key, timeline_page);
-                }
-            });
-            created
+            self.apply_statuses_inner(page.items, Freshness::Live, Some(fetched_at));
+            self.merge_timeline_head_inner(which, tag, timeline_page)
         });
         Ok(gap)
     }
@@ -976,9 +1190,10 @@ where
             return Ok(false);
         }
         let status_ids: Vec<String> = page.items.iter().map(|status| status.id.clone()).collect();
+        let fetched_at = self.clock.now_unix_millis();
         let (which, tag) = key;
         self.state.batch(|| {
-            self.upsert_entities(page.items, Vec::new());
+            self.apply_statuses_inner(page.items, Freshness::Live, Some(fetched_at));
             self.dispatch(Command::TimelineGapFilled {
                 which,
                 tag,
@@ -1004,8 +1219,13 @@ where
             StreamEvent::Update(status) | StreamEvent::StatusUpdate(status) => {
                 let status_val = (**status).clone();
                 let is_update = matches!(event, StreamEvent::Update(_));
+                let fetched_at = self.clock.now_unix_millis();
                 self.state.batch(|| {
-                    self.upsert_entities(vec![status_val.clone()], Vec::new());
+                    self.apply_statuses_inner(
+                        vec![status_val.clone()],
+                        Freshness::Live,
+                        Some(fetched_at),
+                    );
                     let reconciled = self.state.send_queue.with(|q| {
                         let mut copy = q.clone();
                         copy.reconcile_remote_echo(&status_val).map(|_| copy)
@@ -1039,17 +1259,33 @@ where
             }
             StreamEvent::Notification(note) => {
                 let statuses = note.status.iter().cloned().collect();
-                self.upsert_entities(statuses, vec![note.account.clone()]);
-                self.dispatch(Command::NotificationsUpserted {
-                    items: vec![(**note).clone()],
+                let fetched_at = self.clock.now_unix_millis();
+                self.state.batch(|| {
+                    self.apply_accounts_inner(
+                        vec![note.account.clone()],
+                        Freshness::Live,
+                        Some(fetched_at),
+                    );
+                    self.apply_statuses_inner(statuses, Freshness::Live, Some(fetched_at));
+                    self.dispatch(Command::NotificationsUpserted {
+                        items: vec![(**note).clone()],
+                    });
                 });
                 true
             }
             StreamEvent::Conversation(thread) => {
                 let statuses = thread.last_status.iter().cloned().collect();
-                self.upsert_entities(statuses, thread.accounts.clone());
-                self.dispatch(Command::ConversationsUpserted {
-                    items: vec![(**thread).clone()],
+                let fetched_at = self.clock.now_unix_millis();
+                self.state.batch(|| {
+                    self.apply_accounts_inner(
+                        thread.accounts.clone(),
+                        Freshness::Live,
+                        Some(fetched_at),
+                    );
+                    self.apply_statuses_inner(statuses, Freshness::Live, Some(fetched_at));
+                    self.dispatch(Command::ConversationsUpserted {
+                        items: vec![(**thread).clone()],
+                    });
                 });
                 true
             }
@@ -1105,22 +1341,8 @@ where
         statuses: Vec<Status>,
         cursor: Option<String>,
     ) {
-        let status_ids = statuses
-            .iter()
-            .map(|status| status.id.clone())
-            .collect::<Vec<_>>();
-        self.upsert_entities(statuses, Vec::new());
-        self.dispatch(Command::TimelineLoaded {
-            which,
-            tag,
-            page: TimelinePage {
-                status_ids,
-                max_id: cursor,
-                gaps: Vec::new(),
-                fetched_at: Some(self.clock.now_unix_millis()),
-            },
-            append: false,
-        });
+        let fetched_at = self.clock.now_unix_millis();
+        let _ = self.apply_timeline_page(which, tag, statuses, cursor, fetched_at, false);
     }
 
     /// Adopt a page whose items are not statuses: the server painted it, and the store should
@@ -1129,14 +1351,7 @@ where
     /// Same contract as [`Self::adopt_page`]: this is the server's answer, not a guess, so it
     /// carries a timestamp and the screen's `held` check stops asking.
     pub fn adopt_items(&self, kind: PageKind, items: PageItems, cursor: Option<String>) {
-        self.absorb(&items);
-        self.dispatch(Command::PageLoaded {
-            kind,
-            items,
-            cursor,
-            append: false,
-            fetched_at: self.clock.now_unix_millis(),
-        });
+        self.apply_page(kind, items, cursor, false, self.clock.now_unix_millis());
     }
 
     /// A stored page, as the last fetch left it.
@@ -1163,15 +1378,9 @@ where
         } else {
             PaginationState::HitEnd
         };
+        let fetched_at = self.clock.now_unix_millis();
         self.state.batch(|| {
-            self.absorb(&items);
-            self.dispatch(Command::PageLoaded {
-                kind: kind.clone(),
-                items,
-                cursor,
-                append,
-                fetched_at: self.clock.now_unix_millis(),
-            });
+            self.apply_page(kind.clone(), items, cursor, append, fetched_at);
             self.dispatch(Command::PaginationChanged {
                 kind,
                 state: next_state,
@@ -1435,18 +1644,9 @@ where
                 return;
             }
             if let Ok(statuses) = serde_json::from_slice::<Vec<Status>>(&bytes) {
-                // Merge only statuses the store lacks, through the command that inserts
-                // missing authors with `or_insert`: a restored cache must not replace a
-                // fresher account avatar already held for the same id.
-                let missing: Vec<Status> = self.state.statuses.with(|held| {
-                    statuses
-                        .into_iter()
-                        .filter(|status| !held.contains_key(&status.id))
-                        .collect()
-                });
-                if !missing.is_empty() {
-                    self.dispatch(Command::StatusesUpserted { statuses: missing });
-                }
+                // Cache restore only fills gaps: entities already held keep their fresher
+                // avatar/display/content fields, while missing ones are restored.
+                self.apply_cached_statuses(statuses, cached_at);
             }
         }
         if self.session_epoch.get() != epoch {
@@ -1666,14 +1866,7 @@ where
             PaginationState::HitEnd
         };
         self.state.batch(|| {
-            self.absorb(&items);
-            self.dispatch(Command::PageLoaded {
-                kind: kind.clone(),
-                items,
-                cursor: next,
-                append: continued,
-                fetched_at: now,
-            });
+            self.apply_page(kind.clone(), items, next, continued, now);
             self.dispatch(Command::PaginationChanged {
                 kind,
                 state: next_state,

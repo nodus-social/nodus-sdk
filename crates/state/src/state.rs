@@ -128,12 +128,13 @@ impl TimelinePage {
     /// reader has already scrolled through, and duplicates are dropped by id so a
     /// paging hiccup cannot render the same status twice.
     pub fn append(&mut self, older: Self) {
-        let known: std::collections::HashSet<String> = self.status_ids.iter().cloned().collect();
+        let mut known: std::collections::HashSet<String> =
+            self.status_ids.iter().cloned().collect();
         self.status_ids.extend(
             older
                 .status_ids
                 .into_iter()
-                .filter(|id| !known.contains(id)),
+                .filter(|id| known.insert(id.clone())),
         );
         self.max_id = older.max_id;
     }
@@ -156,7 +157,12 @@ impl TimelinePage {
             LinkedChunk::<String, GapToken>::from_items(std::mem::take(&mut self.status_ids));
         let inserted = lc.push_front_page(fresh.status_ids, candidate_gap.clone());
         self.status_ids = lc.items().cloned().collect();
-        self.fetched_at = fresh.fetched_at.or(self.fetched_at);
+        if let Some(fetched_at) = fresh.fetched_at {
+            self.fetched_at = Some(
+                self.fetched_at
+                    .map_or(fetched_at, |held| held.max(fetched_at)),
+            );
+        }
         if inserted {
             if let Some(gap) = candidate_gap {
                 self.gaps.push(gap.clone());
@@ -335,5 +341,45 @@ impl Default for AppState {
             accounts: Handle::new(HashMap::new()),
             send_queue: Handle::new(crate::send_queue::SendQueueState::default()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(ids: &[&str], max_id: Option<&str>, fetched_at: Option<i64>) -> TimelinePage {
+        TimelinePage {
+            status_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            max_id: max_id.map(str::to_owned),
+            gaps: Vec::new(),
+            fetched_at,
+        }
+    }
+
+    #[test]
+    fn timeline_append_drops_duplicates_including_within_the_older_page() {
+        let mut held = page(&["1", "2"], Some("2"), Some(100));
+        held.append(page(&["2", "3", "3", "4"], Some("4"), Some(50)));
+        assert_eq!(held.status_ids, vec!["1", "2", "3", "4"]);
+        assert_eq!(held.max_id.as_deref(), Some("4"));
+        assert_eq!(held.fetched_at, Some(100), "head freshness is kept");
+    }
+
+    #[test]
+    fn timeline_merge_head_dedups_and_keeps_the_newest_timestamp() {
+        let mut held = page(&["2", "3"], Some("3"), Some(100));
+        let gap = held.merge_head(page(&["1", "2"], Some("2"), Some(200)));
+        assert!(gap.is_none(), "overlapping head stitches without a gap");
+        assert_eq!(held.status_ids, vec!["1", "2", "3"]);
+        assert_eq!(held.fetched_at, Some(200));
+    }
+
+    #[test]
+    fn timeline_prepend_live_is_deduplicated() {
+        let mut held = page(&["2"], None, Some(10));
+        assert!(held.prepend_live("1".to_owned()));
+        assert!(!held.prepend_live("1".to_owned()));
+        assert_eq!(held.status_ids, vec!["1", "2"]);
     }
 }

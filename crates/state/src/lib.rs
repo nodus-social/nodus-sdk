@@ -10,6 +10,7 @@ pub mod command;
 pub mod diff;
 pub mod handle;
 pub mod linked_chunk;
+pub mod merge;
 pub mod page;
 pub mod send_queue;
 pub mod state;
@@ -20,6 +21,7 @@ pub use command::Command;
 pub use diff::{VectorDiff, diff_slices};
 pub use handle::{Handle, Subscription};
 pub use linked_chunk::{Chunk, GapToken, LinkedChunk};
+pub use merge::{Freshness, merge_account, merge_status};
 pub use page::PaginationState;
 pub use send_queue::{
     LocalEchoStatus, MAX_TRANSIENT_RETRIES, QueuedAction, QueuedItem, SendErrorKind, SendQueueState,

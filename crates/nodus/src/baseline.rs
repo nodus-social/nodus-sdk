@@ -160,7 +160,6 @@ mod tests {
         (Feature::Pages, false, false, false),
         (Feature::StylePublic, false, false, false),
         (Feature::Push, false, true, true),
-        (Feature::MediaLibrary, false, false, false),
         (Feature::Libraries, false, false, false),
         (Feature::LibraryProgress, false, false, false),
         (Feature::Groups, false, false, false),

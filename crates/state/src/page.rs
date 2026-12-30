@@ -169,9 +169,13 @@ impl PageEntry {
         if !self.items.same_shape(&older.items) {
             return;
         }
-        let known: HashSet<String> = self.items.ids().into_iter().collect();
+        let mut known: HashSet<String> = self.items.ids().into_iter().collect();
         let older_ids = older.items.ids();
-        let keep: Vec<bool> = older_ids.iter().map(|id| !known.contains(id)).collect();
+        let keep: Vec<bool> = older_ids
+            .iter()
+            .map(|id| known.insert(id.clone()))
+            .collect();
+        let older_fetched_at = older.fetched_at;
 
         match (&mut self.items, older.items) {
             (PageItems::Statuses(mine), PageItems::Statuses(theirs)) => {
@@ -198,6 +202,9 @@ impl PageEntry {
             _ => {}
         }
         self.cursor = older.cursor;
+        if self.fetched_at.is_none() {
+            self.fetched_at = older_fetched_at;
+        }
     }
 
     /// Drops references to a deleted status from this page.

@@ -74,7 +74,6 @@ impl Feature {
             Self::Pages => "pages",
             Self::StylePublic => "style_public",
             Self::Push => "push",
-            Self::MediaLibrary => "media_library",
             Self::Libraries => "libraries",
             Self::LibraryProgress => "library_progress",
             Self::Groups => "groups",

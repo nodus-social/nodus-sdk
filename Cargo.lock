@@ -688,6 +688,7 @@ dependencies = [
  "nodus-client-core",
  "nodus-protocol",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -2258,3 +2258,272 @@ fn paginator_transitions_and_deduplicates_in_flight_requests() {
         assert_eq!(items.len(), 1);
     }
 }
+
+fn rich_status(id: &str, account_id: &str, avatar: &str, content: &str) -> Status {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "created_at": "2026-11-07T00:00:00.000Z",
+        "content": content,
+        "visibility": "public",
+        "favourites_count": 4,
+        "account": {
+            "id": account_id,
+            "acct": format!("{account_id}@remote.test"),
+            "display_name": "Alice",
+            "avatar": avatar
+        }
+    }))
+    .expect("a status the model accepts")
+}
+
+#[test]
+fn live_status_upsert_keeps_richer_held_fields_and_syncs_the_author() {
+    let sdk = sdk_with();
+    sdk.apply_statuses(vec![rich_status(
+        "s1",
+        "account-1",
+        "https://remote.test/media/alice.png",
+        "<p>rich body</p>",
+    )]);
+
+    let sparse: Status = serde_json::from_value(serde_json::json!({
+        "id": "s1",
+        "created_at": "2026-11-07T00:00:00.000Z",
+        "content": "<p></p>",
+        "visibility": "public",
+        "account": {
+            "id": "account-1",
+            "acct": "account-1@remote.test",
+            "display_name": "",
+            "avatar": "/media/default-avatar.png"
+        }
+    }))
+    .expect("sparse status");
+    sdk.apply_statuses(vec![sparse]);
+
+    let held = sdk.read_status("s1").expect("status stays readable");
+    assert_eq!(held.content, "<p>rich body</p>");
+    assert_eq!(held.account.avatar, "https://remote.test/media/alice.png");
+    assert_eq!(held.account.display_name, "Alice");
+    assert_eq!(
+        sdk.read_account("account-1").map(|account| account.avatar),
+        Some("https://remote.test/media/alice.png".to_owned())
+    );
+}
+
+#[test]
+fn an_older_timestamped_source_does_not_overwrite_newer_entities_or_pages() {
+    use nodus_state::Timeline;
+
+    let sdk = sdk_with();
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![rich_status(
+            "s1",
+            "account-1",
+            "https://remote.test/media/fresh.png",
+            "<p>fresh</p>",
+        )],
+        Some("c-fresh".to_owned()),
+        5_000,
+        false,
+    );
+
+    let older = rich_status(
+        "s1",
+        "account-1",
+        "https://remote.test/media/older.png",
+        "<p>older</p>",
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![older],
+        Some("c-old".to_owned()),
+        1_000,
+        false,
+    );
+
+    let held = sdk.read_status("s1").expect("status");
+    assert_eq!(held.content, "<p>fresh</p>");
+    assert_eq!(held.account.avatar, "https://remote.test/media/fresh.png");
+    let (statuses, cursor) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(cursor.as_deref(), Some("c-fresh"));
+
+    sdk.apply_statuses(vec![rich_status(
+        "s1",
+        "account-1",
+        "https://remote.test/media/newest.png",
+        "<p>newest</p>",
+    )]);
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![rich_status(
+            "s1",
+            "account-1",
+            "https://remote.test/media/newest.png",
+            "<p>newest</p>",
+        )],
+        Some("c-newest".to_owned()),
+        6_000,
+        false,
+    );
+    let updated = sdk.read_status("s1").expect("status");
+    assert_eq!(updated.content, "<p>newest</p>");
+    assert_eq!(
+        sdk.read_timeline(&TimelineRequest::Home).1.as_deref(),
+        Some("c-newest")
+    );
+}
+
+#[test]
+fn applying_an_older_page_only_fills_missing_entities() {
+    use nodus_state::Timeline;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = sdk_with();
+    sdk.apply_page(
+        PageKind::Bookmarks,
+        PageItems::Statuses(vec![rich_status(
+            "fresh",
+            "account-1",
+            "https://remote.test/media/fresh.png",
+            "<p>fresh</p>",
+        )]),
+        None,
+        false,
+        5_000,
+    );
+
+    sdk.apply_page(
+        PageKind::Bookmarks,
+        PageItems::Statuses(vec![
+            rich_status(
+                "fresh",
+                "account-1",
+                "https://remote.test/media/older.png",
+                "<p>older</p>",
+            ),
+            rich_status(
+                "cached-only",
+                "account-2",
+                "https://remote.test/media/cached.png",
+                "<p>cached</p>",
+            ),
+        ]),
+        Some("cursor-old".to_owned()),
+        false,
+        1_000,
+    );
+
+    let page = sdk.page(&PageKind::Bookmarks).expect("bookmarks page");
+    assert_eq!(
+        page.cursor, None,
+        "older cursor must not replace the newer page"
+    );
+    if let PageItems::Statuses(items) = page.items {
+        assert_eq!(
+            items.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["fresh"]
+        );
+    } else {
+        panic!("expected statuses page");
+    }
+    let fresh = sdk.read_status("fresh").expect("fresh status");
+    assert_eq!(fresh.content, "<p>fresh</p>");
+    assert_eq!(fresh.account.avatar, "https://remote.test/media/fresh.png");
+    assert!(
+        sdk.read_status("cached-only").is_some(),
+        "older page still fills missing entities"
+    );
+    let _ = Timeline::Home;
+}
+
+#[test]
+fn page_loaded_absorbs_embedded_entities_directly() {
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = sdk_with();
+    let results = SearchResults {
+        accounts: vec![account("search-account")],
+        statuses: vec![boosted_status(
+            "search-status",
+            "search-booster",
+            "search-orig",
+            "search-author",
+        )],
+        hashtags: Vec::new(),
+    };
+    sdk.dispatch(Command::PageLoaded {
+        kind: PageKind::Search("query".to_owned()),
+        items: PageItems::Search(Box::new(results)),
+        cursor: None,
+        append: false,
+        fetched_at: 1_000,
+    });
+
+    assert!(sdk.read_account("search-account").is_some());
+    assert!(sdk.read_account("search-booster").is_some());
+    assert!(sdk.read_account("search-author").is_some());
+    assert!(sdk.read_status("search-status").is_some());
+}
+
+#[test]
+fn cached_status_restore_preserves_richer_existing_status_content() {
+    use nodus_persist::{CacheKey, Persistence};
+    use nodus_state::{Timeline, TimelinePage};
+
+    let cache = MemoryPersistence::new();
+    let cached_status = rich_status(
+        "s1",
+        "account-1",
+        "https://remote.test/media/cached.png",
+        "<p>cached body</p>",
+    );
+    let cached_page = TimelinePage {
+        status_ids: vec!["s1".to_owned()],
+        max_id: None,
+        gaps: Vec::new(),
+        fetched_at: Some(1_000),
+    };
+    block_on(cache.store(
+        &CacheKey::Statuses {
+            host: "remote.test".to_owned(),
+            account_id: "self-1".to_owned(),
+        },
+        serde_json::to_vec(&[cached_status]).expect("serialize statuses"),
+    ))
+    .expect("store statuses");
+    block_on(cache.store(
+        &CacheKey::Timeline {
+            host: "remote.test".to_owned(),
+            account_id: "self-1".to_owned(),
+            which: Timeline::Home,
+            tag: None,
+        },
+        serde_json::to_vec(&cached_page).expect("serialize page"),
+    ))
+    .expect("store page");
+
+    let sdk = Sdk::new(Pages::of(Vec::new()), cache, FixedClock::at(5_000));
+    sdk.adopt_session(signed_in_session());
+    sdk.apply_statuses(vec![rich_status(
+        "s1",
+        "account-1",
+        "https://remote.test/media/live.png",
+        "<p>live body</p>",
+    )]);
+    block_on(sdk.restore_home_timeline("remote.test"));
+
+    let status = sdk.read_status("s1").expect("restored status");
+    assert_eq!(status.content, "<p>live body</p>");
+    assert_eq!(status.account.avatar, "https://remote.test/media/live.png");
+    assert_eq!(
+        sdk.read_timeline(&TimelineRequest::Home).0.len(),
+        1,
+        "the cached home page still restores its ids"
+    );
+}

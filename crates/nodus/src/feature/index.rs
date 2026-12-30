@@ -79,11 +79,10 @@ impl Feature {
             Self::Pages => 64,
             Self::StylePublic => 65,
             Self::Push => 66,
-            Self::MediaLibrary => 67,
-            Self::Libraries => 68,
-            Self::LibraryProgress => 69,
-            Self::Groups => 70,
-            Self::Attendance => 71,
+            Self::Libraries => 67,
+            Self::LibraryProgress => 68,
+            Self::Groups => 69,
+            Self::Attendance => 70,
         }
     }
 }
