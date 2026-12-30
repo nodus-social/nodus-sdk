@@ -44,9 +44,10 @@ pub use nodus_state::{
 };
 
 pub use nodus_protocol::{
-    BatchCall, BatchResponse, BatchResult, Capabilities, Feature, HttpRequest, HttpResponse,
-    Method, NodusInstance, RestInstance, StateSyncRequest, SyncDiff, SyncEvent, SyncRoot,
-    SyncStatus, Token, Transport, Verb,
+    BatchCall, BatchResponse, BatchResult, CLIENT_SYNC_PATH, CLIENT_SYNC_PROTOCOL, Capabilities,
+    ClientSyncCommand, Feature, HttpRequest, HttpResponse, Method, NodusInstance, RestInstance,
+    ServerSyncFrame, StateSyncRequest, SyncDiff, SyncEvent, SyncRoot, SyncStatus, SyncTopic,
+    SyncTopicParseError, Token, Transport, Verb,
 };
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]

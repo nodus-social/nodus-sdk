@@ -117,7 +117,13 @@ impl<T: Transport> InstanceApi for RestInstance<T> {
     ) -> Result<Page<Status>> {
         let mut url =
             self.page_url_segments(&["api", "v1", "accounts", &id.0, "statuses"], &params)?;
-        {
+        let has_extra = query.filter.only_media()
+            || query.filter.exclude_replies()
+            || query.filter.exclude_reblogs()
+            || query.filter.only_replies()
+            || query.pinned
+            || query.sort != crate::model::ProfilePostSort::Newest;
+        if has_extra {
             let mut pairs = url.query_pairs_mut();
             if query.filter.only_media() {
                 pairs.append_pair("only_media", "true");

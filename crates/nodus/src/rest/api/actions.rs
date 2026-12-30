@@ -318,15 +318,20 @@ impl<T: Transport> AccountActions for RestInstance<T> {
 }
 
 fn apply_follow_query(url: &mut url::Url, query: &crate::model::FollowListQuery) {
-    let mut pairs = url.query_pairs_mut();
     let trimmed = query.q.trim();
+    let has_filter = query.filter != crate::model::FollowListFilter::All;
+    let has_sort = query.sort != crate::model::FollowListSort::Default;
+    if trimmed.is_empty() && !has_filter && !has_sort {
+        return;
+    }
+    let mut pairs = url.query_pairs_mut();
     if !trimmed.is_empty() {
         pairs.append_pair("q", trimmed);
     }
-    if query.filter != crate::model::FollowListFilter::All {
+    if has_filter {
         pairs.append_pair("filter", query.filter.as_str());
     }
-    if query.sort != crate::model::FollowListSort::Default {
+    if has_sort {
         pairs.append_pair("sort", query.sort.as_str());
     }
 }

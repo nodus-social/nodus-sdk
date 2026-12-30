@@ -16,6 +16,7 @@ pub mod active;
 pub mod baseline;
 pub mod batch;
 pub mod capabilities;
+pub mod client_sync;
 pub mod events;
 pub mod feature;
 pub mod plan;
@@ -37,6 +38,10 @@ pub use nodus_client_core::{
 pub use active::ActiveFeatures;
 pub use batch::{BatchCall, BatchResponse, BatchResult, Verb};
 pub use capabilities::{Capabilities, Provider};
+pub use client_sync::{
+    CLIENT_SYNC_PATH, CLIENT_SYNC_PROTOCOL, ClientSyncCommand, ServerSyncFrame, SyncTopic,
+    SyncTopicParseError,
+};
 pub use events::{Event, EventKind, Subscription};
 pub use feature::Feature;
 pub use plan::{Need, Plan, Surface, choose};

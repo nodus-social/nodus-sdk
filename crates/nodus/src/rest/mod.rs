@@ -486,11 +486,19 @@ fn push_segments(url: &mut Url, segments: &[&str]) -> Result<()> {
 }
 
 fn apply_page_params(url: &mut Url, params: &PageParams) {
+    let offset = params.cursor_offset();
+    if params.limit.is_none()
+        && offset.is_none()
+        && params.max_id.is_none()
+        && params.since_id.is_none()
+    {
+        return;
+    }
     let mut query = url.query_pairs_mut();
     if let Some(limit) = params.limit {
         query.append_pair("limit", &limit.to_string());
     }
-    if let Some(offset) = params.cursor_offset() {
+    if let Some(offset) = offset {
         query.append_pair("offset", &offset.to_string());
     } else if let Some(max_id) = &params.max_id {
         query.append_pair("max_id", max_id);
@@ -829,5 +837,18 @@ mod tests {
             &PageParams::first(40),
         );
         assert_eq!(page.next_max_id.as_deref(), Some("offset:40"));
+    }
+
+    #[test]
+    fn empty_page_params_leave_no_trailing_separator() {
+        let instance = Instance::parse("https://nodus.example").expect("valid instance");
+        let client = RestInstance::with_transport(&instance, "tok", DummyTransport);
+        let url = client
+            .page_url("/api/v1/accounts/1/statuses", &PageParams::default())
+            .expect("valid url");
+        assert_eq!(
+            url.as_str(),
+            "https://nodus.example/api/v1/accounts/1/statuses"
+        );
     }
 }
