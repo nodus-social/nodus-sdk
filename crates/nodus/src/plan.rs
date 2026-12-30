@@ -5,16 +5,15 @@
 //! [`choose`] therefore never answers "nothing" — the fallback is the Mastodon surface,
 //! which every instance speaks. Whether the fallback is *good enough* is the caller's
 //! judgement: a timeline can be built from `/api/v1/timelines/home`, while the
-//! recommendation feed cannot be built from anything, so a caller that needs
-//! [`Need::feed_accounts`] must decide whether to show an empty tab rather than ask
-//! again.
+//! optional extension cannot be built from anything, so a caller that needs it
+//! must decide whether to degrade rather than ask again.
 
 use crate::capabilities::{Capabilities, Feature};
 
 /// What one screen or one background task actually needs.
 ///
 /// Built by chaining, so the caller reads as the sentence it is
-/// (`Need::none().feed_accounts().batch()`). A set of flags rather than a `Vec<Feature>`
+/// (`Need::none().batch()`). A set of flags rather than a `Vec<Feature>`
 /// because the interesting cases are the combinations ("a feed that also reports
 /// feedback"), and asking for a feature the screen never uses would downgrade the
 /// client for no reason.
@@ -33,7 +32,7 @@ impl Need {
     /// Everything this build of the protocol offers.
     #[must_use]
     pub fn everything() -> Self {
-        Self::none().feed_accounts().events().sync_token().batch()
+        Self::none().batch()
     }
 
     fn with(mut self, feature: Feature) -> Self {
@@ -43,28 +42,16 @@ impl Need {
         self
     }
 
-    /// The recommendation feed (`/api/v1/feed/accounts`).
-    #[must_use]
-    pub fn feed_accounts(self) -> Self {
-        self.with(Feature::FeedAccounts)
-    }
-
-    /// Interaction feedback is accepted (`/api/v1/events`).
-    #[must_use]
-    pub fn events(self) -> Self {
-        self.with(Feature::Events)
-    }
-
-    /// The server keeps an encrypted token and syncs follows (`/api/v1/sync/token`).
-    #[must_use]
-    pub fn sync_token(self) -> Self {
-        self.with(Feature::SyncToken)
-    }
-
     /// Several reads in one round trip (`/api/v1/batch`).
     #[must_use]
     pub fn batch(self) -> Self {
         self.with(Feature::Batch)
+    }
+
+    /// Poll creation and voting (`/api/v1/polls/:id/votes`).
+    #[must_use]
+    pub fn polls(self) -> Self {
+        self.with(Feature::Polls)
     }
 
     /// The features this need requires, in the order they were added.
@@ -167,15 +154,15 @@ mod tests {
 
     #[test]
     fn a_need_that_does_not_use_the_missing_feature_still_optimizes() {
-        let capabilities = with(&[Feature::FeedAccounts, Feature::Batch]);
-        let plan = choose(&capabilities, &Need::none().feed_accounts().batch());
+        let capabilities = with(&[Feature::Batch, Feature::Polls]);
+        let plan = choose(&capabilities, &Need::none().batch());
         assert!(plan.is_optimized());
     }
 
     #[test]
     fn one_missing_feature_in_the_need_downgrades_the_whole_screen() {
         let capabilities = with(&[Feature::Batch]);
-        let plan = choose(&capabilities, &Need::none().batch().sync_token());
+        let plan = choose(&capabilities, &Need::none().batch().polls());
         assert_eq!(plan.preferred, Surface::Mastodon);
     }
 

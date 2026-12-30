@@ -130,8 +130,8 @@ impl SyncService {
     }
 
     /// Records a successful sync cycle.
-    pub fn record_success(&mut self, now: Instant, now_ms: i64, timeline_ok: bool, feed_ok: bool) {
-        self.driver.record_cycle(now, timeline_ok, feed_ok, false);
+    pub fn record_success(&mut self, now: Instant, now_ms: i64, timeline_ok: bool) {
+        self.driver.record_cycle(now, timeline_ok, false);
         self.indicator.on_idle(now_ms);
         if self.state != SyncServiceState::AuthExpired {
             self.state = if self.driver.online() == OnlineState::Offline {
@@ -196,7 +196,6 @@ impl SyncService {
                 indicator,
                 plan: Plan {
                     load_timeline: false,
-                    refresh_feed: false,
                     retry_in: None,
                     reconnect_in: None,
                 },

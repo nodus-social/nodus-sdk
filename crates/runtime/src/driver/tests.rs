@@ -13,17 +13,16 @@ fn start() -> Instant {
 }
 
 #[test]
-fn a_fresh_driver_loads_everything_immediately() {
+fn a_fresh_driver_loads_immediately() {
     let now = start();
     let plan = Driver::new().plan(now);
     assert!(plan.load_timeline, "nothing has loaded yet");
-    assert!(plan.refresh_feed, "nothing has loaded yet");
     assert_eq!(plan.retry_in, None, "nothing has failed yet");
     assert_eq!(plan.reconnect_in, None, "the stream backoff is zero-based");
 }
 
 #[test]
-fn a_success_clears_the_staleness_for_both_reads() {
+fn a_success_clears_the_staleness() {
     let now = start();
     let mut driver = Driver::new();
     driver.record_attempt(now);
@@ -31,7 +30,6 @@ fn a_success_clears_the_staleness_for_both_reads() {
 
     let plan = driver.plan(now + Duration::from_secs(1));
     assert!(!plan.load_timeline);
-    assert!(!plan.refresh_feed);
 }
 
 #[test]
@@ -175,47 +173,9 @@ fn the_default_budget_is_the_empty_one() {
         driver.budget(),
         Budget {
             last_timeline_success: None,
-            last_feed_success: None,
             last_attempt: None,
             failures: 0,
             stream: StreamPhase::Idle,
         }
     );
-}
-
-#[test]
-fn timeline_only_success_does_not_reset_feed_staleness() {
-    let now = start();
-    let mut driver = Driver::new();
-    driver.record_success(now);
-
-    driver.record_timeline_success(now + TIMELINE_STALE);
-
-    assert_eq!(
-        driver.budget().last_timeline_success,
-        Some(now + TIMELINE_STALE)
-    );
-    assert_eq!(driver.budget().last_feed_success, Some(now));
-    assert!(
-        driver.plan(now + crate::scheduler::FEED_STALE).refresh_feed,
-        "feed must still go stale at FEED_STALE after a timeline-only refresh"
-    );
-}
-
-#[test]
-fn partial_failure_preserves_failure_backoff_while_advancing_succeeded_read() {
-    let now = start();
-    let mut driver = Driver::new();
-    driver.record_success(now);
-    driver.record_attempt(now + TIMELINE_STALE);
-    driver.record_failure();
-    assert_eq!(driver.budget().failures, 1);
-
-    let later = now + crate::scheduler::FEED_STALE;
-    driver.record_attempt(later);
-    driver.record_cycle(later, true, false, true);
-
-    assert_eq!(driver.budget().last_timeline_success, Some(later));
-    assert_eq!(driver.budget().last_feed_success, Some(now));
-    assert_eq!(driver.budget().failures, 2);
 }

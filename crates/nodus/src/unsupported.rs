@@ -78,7 +78,7 @@ mod tests {
         let nodus = Capabilities::from_parts("0.1.0", &["batch".to_owned()]);
         assert_eq!(nodus.provider(), Provider::Nodus);
         assert!(capability_error(&nodus, Feature::Batch, VERB, 404).is_none());
-        assert!(capability_error(&nodus, Feature::SyncToken, VERB, 404).is_some());
+        assert!(capability_error(&nodus, Feature::Polls, VERB, 404).is_some());
     }
 
     #[test]

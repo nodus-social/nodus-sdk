@@ -8,7 +8,7 @@
 //!
 //! `moderation_rules` is not a new spelling: it is the existing `Feature::ModerationRules`
 //! row above, whose bit is unchanged, and it is the moderation-patterns section of the
-//! vocabulary. The published list therefore names 71 capabilities, not 72.
+//! vocabulary. The published list therefore names 72 capabilities.
 //!
 //! | Feature | Mastodon 4.6.3 | Misskey 2026.11.0 |
 //! |---|---|---|
@@ -34,9 +34,6 @@
 //! | `settings_transfer` | no concept, no route | no — `i/registry/get-all` only stores settings |
 //! | `report_forwarding` | no — forwarding is automatic, no route | yes — `400 POST /api/admin/forward-abuse-user-report` |
 //! | `account_deletion` | no client route | yes — `400 POST /api/i/delete-account` |
-//! | `feed_accounts` | no concept, no route | no concept, no route |
-//! | `events` | no concept, no route | no concept, no route |
-//! | `sync_token` | no concept, no route | no concept, no route |
 //! | `favourites` | yes — `200 GET /api/v1/favourites` | yes — `200 POST /api/i/favorites` |
 //! | `bookmarks` | yes — `200 GET /api/v1/bookmarks` | no — `404 POST /api/i/bookmarks`; `i/favorites` is `favourites` |
 //! | `conversations` | yes — `200 GET /api/v1/conversations` | yes — `200 POST /api/chat/history` (`[]`; Misskey v13 renamed `messaging/*` to `chat/*`, so `chat/history` is the 1:1 direct-message history; probe: nodus-web#9) |
@@ -117,9 +114,6 @@ pub(super) const fn decision(feature: Feature) -> [bool; 3] {
         Feature::SettingsTransfer => [false, false, false],
         Feature::ReportForwarding => [false, false, true],
         Feature::AccountDeletion => [false, false, true],
-        Feature::FeedAccounts => [false, false, false],
-        Feature::Events => [false, false, false],
-        Feature::SyncToken => [false, false, false],
         Feature::Favourites => [false, true, true],
         Feature::Bookmarks => [false, true, false],
         Feature::Conversations => [false, true, true],

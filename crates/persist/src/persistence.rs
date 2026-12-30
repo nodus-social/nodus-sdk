@@ -68,8 +68,6 @@ pub enum CacheKey {
         /// Account id that owns the queue.
         account_id: String,
     },
-    /// The discovery API's `meta` document, so boot can render before it resolves.
-    DiscoveryMeta,
 }
 
 impl CacheKey {
@@ -94,7 +92,6 @@ impl CacheKey {
             Self::Emoji { host } => format!("emoji:{host}"),
             Self::Drafts { host, account_id } => format!("drafts:{host}:{account_id}"),
             Self::SendQueue { host, account_id } => format!("send_queue:{host}:{account_id}"),
-            Self::DiscoveryMeta => "discovery:meta".to_owned(),
         }
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! One state machine and command vocabulary for every client. The crate owns no
 //! protocol logic: `nodus-client-core` defines the shared model and operation
-//! traits, `nodus-runtime` runs the state machine, `nodus-state` is the observed
-//! tree, and `nodus-discovery` is the recommendation transport. `ActivityPub`,
-//! Mastodon and Misskey are optional protocol adapters around that core.
+//! traits, `nodus-runtime` runs the state machine, and `nodus-state` is the
+//! observed tree. `ActivityPub`, Mastodon and Misskey are optional protocol
+//! adapters around that core.
 //!
 //! ```text
 //! web/mobile/desktop ──► nodus-client-sdk ──► runtime ──► state
@@ -35,12 +35,11 @@ pub use nodus_runtime::{
     jittered_backoff, shell_sdk,
 };
 pub use nodus_state::{
-    AppState, CacheLimits, CacheStats, Chunk, Command, Degraded, Discovery, DwellTracker,
-    FeedState, GapToken, Handle, LinkedChunk, LocalEchoStatus, LruIndex, MAX_DWELL_MS,
-    MAX_EVENTS_PER_BATCH, MAX_TRANSIENT_RETRIES, PaginationState, PostFeedState, QueuedAction,
-    QueuedItem, SendErrorKind, SendQueueState, Session, StreamState, Subscription, SyncConsent,
-    SyncIndicator, SyncIndicatorConfig, SyncIndicatorState, Timeline, TimelineKey, TimelinePage,
-    TimelineRequest, VectorDiff, diff_slices,
+    AppState, CacheLimits, CacheStats, Chunk, Command, GapToken, Handle, LinkedChunk,
+    LocalEchoStatus, LruIndex, MAX_TRANSIENT_RETRIES, PaginationState, QueuedAction, QueuedItem,
+    SendErrorKind, SendQueueState, Session, StreamState, Subscription, SyncIndicator,
+    SyncIndicatorConfig, SyncIndicatorState, Timeline, TimelineKey, TimelinePage, TimelineRequest,
+    VectorDiff, diff_slices,
 };
 
 pub use nodus_protocol::{
@@ -92,12 +91,6 @@ pub mod command {
     pub use nodus_state::command::*;
 }
 
-/// The discovery port and its transports.
-pub mod discovery {
-    pub use nodus_discovery::*;
-    pub use nodus_state::discovery::*;
-}
-
 /// Errors crossing the SDK boundary.
 pub mod error {
     pub use nodus_runtime::error::{PersistenceError, SdkError};
@@ -143,14 +136,13 @@ pub mod instance_api {
 /// ```
 /// use nodus_client_sdk::prelude::*;
 ///
-/// // A discovery outage only degrades the Feed tab; timelines keep rendering.
-/// fn only_feed_is_degraded(error: SdkError<(), ()>) -> bool {
-///     error.is_discovery_only()
+/// fn is_offline(state: &AppState) -> bool {
+///     state.stream.get() == StreamState::Disconnected
 /// }
 /// ```
 pub mod prelude {
     pub use crate::{
-        AppState, Command, Discovery, FeedState, Handle, InstanceApi, Sdk, SdkError, Session,
-        StreamState, Timeline, TimelinePage,
+        AppState, Command, Handle, InstanceApi, Sdk, SdkError, Session, StreamState, Timeline,
+        TimelinePage,
     };
 }

@@ -3,11 +3,10 @@
 //! Everything here is plain data in a [`Handle`](crate::Handle): no methods that
 //! reach the network, no framework types. Views read it, [`Command`]s change it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nodus_client_core::model::{Account, Status};
 use nodus_protocol::Capabilities;
-use nodus_shared::{AccountFeed, AccountItem, PostFeed, PostItem};
 
 use crate::handle::Handle;
 use crate::linked_chunk::{Chunk, GapToken, LinkedChunk};
@@ -104,143 +103,6 @@ impl TimelineRequest<'_> {
 
 /// Key of a cached timeline: which timeline, and which tag for [`Timeline::Tag`].
 pub type TimelineKey = (Timeline, Option<String>);
-
-/// Why a feed is weaker than it could be, surfaced verbatim to the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Degraded {
-    /// Too few signals; the feed uses the cold-start ladder.
-    ColdStart,
-    /// Similarity was computed from an older snapshot.
-    StaleSimilarity,
-    /// No server-side sync, so the server sees only request-scoped signals.
-    NoServerSync,
-}
-
-impl Degraded {
-    /// Parses the wire flag, ignoring values this build does not know.
-    #[must_use]
-    pub fn from_wire(flag: &str) -> Option<Self> {
-        match flag {
-            "cold_start" => Some(Self::ColdStart),
-            "stale_similarity" => Some(Self::StaleSimilarity),
-            "no_server_sync" => Some(Self::NoServerSync),
-            _ => None,
-        }
-    }
-}
-
-/// Recommendation feed state.
-#[derive(Debug, Clone, Default)]
-pub struct FeedState {
-    /// Snapshot id, needed to report impressions against the list they were shown in.
-    pub feed_id: Option<String>,
-    /// Items in display order; already ranked by the server.
-    pub items: Vec<AccountItem>,
-    /// Opaque cursor for the next page.
-    pub next_cursor: Option<String>,
-    /// Generation timestamp reported by the server.
-    pub generated_at: Option<String>,
-    /// Active degradation flags.
-    pub degraded: Vec<Degraded>,
-    /// Item ids dismissed locally, hidden until the next refresh.
-    pub dismissed: Vec<i64>,
-}
-
-fn parse_degraded(flag: Option<&str>) -> Vec<Degraded> {
-    flag.and_then(Degraded::from_wire).into_iter().collect()
-}
-
-impl FeedState {
-    /// Replaces the feed contents with a fresh server response.
-    pub fn replace(&mut self, feed: AccountFeed) {
-        self.feed_id = Some(feed.feed_id);
-        self.items = feed.items;
-        self.next_cursor = feed.next_cursor;
-        self.generated_at = Some(feed.generated_at);
-        self.degraded = parse_degraded(feed.degraded.as_deref());
-        self.dismissed.clear();
-    }
-
-    /// Appends a continuation page, keeping the original snapshot id and dropping duplicates.
-    pub fn extend(&mut self, feed: AccountFeed) {
-        self.feed_id.get_or_insert(feed.feed_id);
-        let known: HashSet<i64> = self.items.iter().map(|item| item.item_id).collect();
-        self.items.extend(
-            feed.items
-                .into_iter()
-                .filter(|item| !known.contains(&item.item_id)),
-        );
-        self.next_cursor = feed.next_cursor;
-        self.generated_at = Some(feed.generated_at);
-        self.degraded = parse_degraded(feed.degraded.as_deref());
-    }
-
-    /// Hides an item until the next refresh.
-    pub fn dismiss(&mut self, item_id: i64) {
-        if !self.dismissed.contains(&item_id) {
-            self.dismissed.push(item_id);
-        }
-    }
-
-    /// Items that should be rendered: the feed minus local dismissals.
-    pub fn visible(&self) -> impl Iterator<Item = &AccountItem> {
-        self.items
-            .iter()
-            .filter(|item| !self.dismissed.contains(&item.item_id))
-    }
-}
-
-/// Recommended posts, as the server ranked them.
-///
-/// Kept beside [`FeedState`] rather than merged into it: the two feeds have
-/// different lifetimes on the server (an account snapshot is reused for minutes, a
-/// post page never is), so one state object would have to guess which lifetime it
-/// was describing.
-#[derive(Debug, Clone, Default)]
-pub struct PostFeedState {
-    /// Snapshot id, needed to report impressions against the list they were shown in.
-    pub feed_id: Option<String>,
-    /// Items in display order.
-    pub items: Vec<PostItem>,
-    /// Opaque cursor for the next page.
-    pub next_cursor: Option<String>,
-    /// Generation timestamp reported by the server.
-    pub generated_at: Option<String>,
-    /// Active degradation flags.
-    pub degraded: Vec<Degraded>,
-}
-
-impl PostFeedState {
-    /// Replaces the contents with a fresh server response.
-    pub fn replace(&mut self, feed: PostFeed) {
-        self.feed_id = Some(feed.feed_id);
-        self.items = feed.items;
-        self.next_cursor = feed.next_cursor;
-        self.generated_at = Some(feed.generated_at);
-        self.degraded = parse_degraded(feed.degraded.as_deref());
-    }
-
-    /// Appends a continuation page, dropping ids already shown.
-    ///
-    /// The server guarantees no repeats within one snapshot, but a snapshot can be
-    /// re-requested after a refresh, and a duplicated `item_id` is a duplicated
-    /// `key` in the view — the one bug a virtualised list cannot survive.
-    pub fn extend(&mut self, feed: PostFeed) {
-        // A continuation page belongs to the snapshot it cursor came from, so the id
-        // is kept rather than overwritten: impressions must name the list they were
-        // shown in, and the first page's id is the one the server minted.
-        self.feed_id.get_or_insert(feed.feed_id);
-        let known: HashSet<i64> = self.items.iter().map(|item| item.item_id).collect();
-        self.items.extend(
-            feed.items
-                .into_iter()
-                .filter(|item| !known.contains(&item.item_id)),
-        );
-        self.next_cursor = feed.next_cursor;
-        self.generated_at = Some(feed.generated_at);
-        self.degraded = parse_degraded(feed.degraded.as_deref());
-    }
-}
 
 /// One page of a timeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -372,23 +234,6 @@ impl TimelinePage {
     }
 }
 
-/// Server-side sync consent, as the server reports it.
-///
-/// Held as `Option` so "we have not asked yet" is representable: a view that renders
-/// `false` while the answer is in flight shows a consent the user never gave, and it
-/// shows it for as long as the request takes.
-///
-/// Two independent consents live here because they are separate decisions: letting
-/// the server hold an encrypted copy of the token (background sync) and letting it
-/// keep interaction telemetry. The second stays off unless the user turns it on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SyncConsent {
-    /// Whether the server holds an encrypted copy of the token.
-    pub enabled: bool,
-    /// Whether interaction telemetry is kept.
-    pub telemetry_opt_in: bool,
-}
-
 /// Everything the client knows, as observed handles.
 ///
 /// Cheap to clone (`Rc` inside). Each field is its own [`Handle`], so a view can
@@ -402,14 +247,8 @@ pub struct AppState {
     pub capabilities: Handle<Capabilities>,
     /// Signed-in account, `None` when signed out.
     pub session: Handle<Option<Session>>,
-    /// What the recommendation server holds for this account.
-    pub sync: Handle<Option<SyncConsent>>,
     /// Streaming socket state.
     pub stream: Handle<StreamState>,
-    /// Recommendation feed.
-    pub feed: Handle<FeedState>,
-    /// Recommended posts.
-    pub posts: Handle<PostFeedState>,
     /// Timeline pages, keyed by timeline and tag.
     pub timelines: Handle<HashMap<TimelineKey, TimelinePage>>,
     /// Statuses by id: the single copy every screen renders.
@@ -488,10 +327,7 @@ impl Default for AppState {
         Self {
             capabilities: Handle::new(Capabilities::mastodon()),
             session: Handle::new(None),
-            sync: Handle::new(None),
             stream: Handle::new(StreamState::Disconnected),
-            feed: Handle::new(FeedState::default()),
-            posts: Handle::new(PostFeedState::default()),
             pages: Handle::new(HashMap::new()),
             paginators: Handle::new(HashMap::new()),
             timelines: Handle::new(HashMap::new()),
@@ -499,92 +335,5 @@ impl Default for AppState {
             accounts: Handle::new(HashMap::new()),
             send_queue: Handle::new(crate::send_queue::SendQueueState::default()),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn feed(cursor: Option<&str>) -> AccountFeed {
-        AccountFeed {
-            feed_id: "f1".to_owned(),
-            generated_at: "2026-11-06T21:00:00Z".to_owned(),
-            contract: "0.1.0".to_owned(),
-            model_version: 0,
-            similarity_age_hours: 0.0,
-            degraded: Some("cold_start".to_owned()),
-            signals_unavailable: Vec::new(),
-            items: Vec::new(),
-            next_cursor: cursor.map(ToOwned::to_owned),
-        }
-    }
-
-    #[test]
-    fn replace_keeps_known_degradations_and_drops_unknown_ones() {
-        let mut state = FeedState::default();
-        state.replace(feed(Some("c2")));
-
-        assert_eq!(state.degraded, vec![Degraded::ColdStart]);
-        assert_eq!(state.next_cursor.as_deref(), Some("c2"));
-    }
-
-    #[test]
-    fn dismiss_is_idempotent_and_cleared_by_refresh() {
-        let mut state = FeedState::default();
-        state.dismiss(7);
-        state.dismiss(7);
-        assert_eq!(state.dismissed, vec![7]);
-
-        state.replace(feed(None));
-        assert_eq!(state.dismissed, Vec::<i64>::new());
-    }
-
-    #[test]
-    fn replace_keeps_feed_id_and_extend_appends_unique_items() {
-        let item = |item_id: i64| AccountItem {
-            item_id,
-            account: nodus_shared::FeedAccount {
-                id: format!("acct-{item_id}"),
-                acct: format!("u{item_id}@remote.test"),
-                display_name: "User".to_owned(),
-                note: String::new(),
-                avatar_url: String::new(),
-                followers_count: 0,
-                last_status_at: None,
-                bot: false,
-                already_following: false,
-            },
-            reason: nodus_shared::Reason {
-                code: "followed_by_similar_users".to_owned(),
-                support: 0,
-                sample_followers: Vec::new(),
-                via: None,
-            },
-        };
-
-        let mut page1 = feed(Some("c1"));
-        page1.items = vec![item(1), item(2)];
-
-        let mut state = FeedState::default();
-        state.replace(page1);
-        state.dismiss(1);
-        assert_eq!(state.feed_id.as_deref(), Some("f1"));
-
-        let mut page2 = feed(None);
-        page2.feed_id = "f2".to_owned();
-        page2.items = vec![item(2), item(3)];
-        state.extend(page2);
-
-        assert_eq!(state.feed_id.as_deref(), Some("f1"));
-        assert_eq!(
-            state.items.iter().map(|i| i.item_id).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        assert_eq!(
-            state.visible().map(|i| i.item_id).collect::<Vec<_>>(),
-            vec![2, 3]
-        );
-        assert_eq!(state.next_cursor, None);
     }
 }

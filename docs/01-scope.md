@@ -11,10 +11,10 @@ is in [02-architecture.md](02-architecture.md).
 The contract and the client state live together because they are one question
 asked at three layers:
 
-- `nodus-shared`: what *our* API returns to clients;
+- `nodus-shared`: the handshake and error envelope shared with the server;
 - `nodus-client-core`: what *an instance* returns to both the sync worker and the
   browser;
-- `nodus-client-sdk`: what the client *does* with both — session, timelines, feed,
+- `nodus-client-sdk`: what the client *does* with both — session, timelines,
   streaming, cache policy.
 
 The last one is the reason this repository is not a passive "contract". If state
@@ -29,13 +29,12 @@ framework dependency, so anything web-only cannot sneak in.
 
 | Crate | Owns | Does not own |
 | --- | --- | --- |
-| `nodus-shared` | the wire DTOs, `CONTRACT_VERSION`, the shared error envelope and `Meta` | HTTP, retries, any I/O |
-| `nodus-client-core` | the Mastodon domain model and `InstanceApi` / `Streaming`, plus instance and app-registration helpers | a chosen transport in the default build |
-| `nodus-client-sdk` | `AppState`, `Command`, `Sdk<I, D, P, C>`, `Handle`, the four port traits, `SdkError` | rendering, routing, token custody |
+| `nodus-shared` | `Meta`, `CONTRACT_VERSION`, `MIN_CONTRACT_VERSION`, and the shared error envelope | HTTP, retries, any I/O |
+| `nodus-client-core` | the instance domain model and `InstanceApi` / `Streaming`, action traits, instance and app-registration helpers | a chosen transport in the default build |
+| `nodus-client-sdk` | `AppState`, `Command`, `Sdk<I, P, C>`, `Handle`, the three port traits, `SdkError` | rendering, routing, token custody |
 
 Anything that would make one consumer's code the other's problem does not belong
-here. `core` (ranking) stays recommender-only precisely because the client must
-not recompute scores; the client renders what it is given.
+here. The client renders what the server gives it; it owns no ranking or scoring.
 
 ## The client-side boundary
 
@@ -43,13 +42,12 @@ What the SDK owns, and therefore what the web client must not re-implement:
 
 - session lifecycle (sign-in, sign-out, cache clear);
 - timeline paging and cache policy (soft TTL, page caps);
-- recommendation feed state, local dismissals, degradation flags;
 - streaming socket state and reconnect bookkeeping;
 - optimistic updates and their rollback.
 
 What it explicitly does not do:
 
-- ranking, scoring or candidate generation (recommender);
+- ranking, scoring or candidate generation;
 - rendering, sanitisation, routing, keyboard handling (web);
 - token custody: the token is handed to a transport, never stored in `AppState`.
 
@@ -66,19 +64,17 @@ These are the rules a change to `nodus-client-sdk` is reviewed against.
 3. **No tokens in state.** The token lives in the client's secret storage and is
    handed to the transport; a view that could read it is a view that could leak
    it. `Session` carries host, account id, `acct` and scopes — nothing else.
-4. **No ranking math.** Ordering comes from the server. The client may dismiss,
-   paginate and explain — not score.
+4. **No ranking math.** Ordering comes from the server. The client paginates and
+   displays — not score.
 5. **No I/O in `dispatch`.** It is synchronous, so a click can change the UI on
    the same frame.
 
 ## Deliberately not here
 
-- **Ranking, similarity, candidate generation.** They live in `recommender`
-  (`nodus-core`), and the feed arrives already ordered with reasons attached
-  ([`recommender/docs/06-ranking.md`](../../recommender/docs/06-ranking.md)).
-- **HTTP for our API, as a concrete client.** The SDK declares the `Discovery`
-  port; the adapters (`gloo-net`, `reqwest`) are built on top of it in
-  [04-roadmap.md](04-roadmap.md) M1.
+- **Ranking, similarity, candidate generation.** Those are server-side concerns;
+  the client renders ordered results.
+- **HTTP in the state crates.** `nodus-state` and `nodus-runtime` declare traits;
+  the concrete `reqwest` / `gloo-net` transports live in `nodus-protocol`.
 - **Framework types.** No Leptos, no `web-sys`, no DOM in the state machine.
 - **Tokens in state.** See invariant 3.
 - **A rendered UI, routes, or styles.** Those are

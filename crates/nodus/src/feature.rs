@@ -62,12 +62,6 @@ pub enum Feature {
     ReportForwarding,
     /// Account deletion from the client.
     AccountDeletion,
-    /// `GET /api/v1/feed/accounts`: recommendations, server-side.
-    FeedAccounts,
-    /// `POST /api/v1/events`: interaction feedback is accepted.
-    Events,
-    /// `PUT /api/v1/sync/token`: the server keeps an encrypted token and syncs follows.
-    SyncToken,
     /// `GET /api/v1/favourites`: the account's saved posts.
     Favourites,
     /// `GET /api/v1/bookmarks`: posts saved for later rather than starred.
@@ -178,7 +172,7 @@ impl Feature {
     ///
     /// Stated separately from [`Feature::ALL`] so the two must agree; the assertion
     /// below turns a forgotten row into a compile error rather than a missing bit.
-    pub const COUNT: usize = 75;
+    pub const COUNT: usize = 72;
 
     /// Every capability this build names.
     ///
@@ -207,9 +201,6 @@ impl Feature {
         Self::SettingsTransfer,
         Self::ReportForwarding,
         Self::AccountDeletion,
-        Self::FeedAccounts,
-        Self::Events,
-        Self::SyncToken,
         Self::Favourites,
         Self::Bookmarks,
         Self::Conversations,

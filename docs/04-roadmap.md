@@ -2,23 +2,19 @@
 
 Status: draft · Last revised: 2026-11-06
 
-The SDK-facing slice of the milestones. Ordered by risk retired, and derived from
-the programme roadmap in
-[`recommender/docs/10-roadmap.md`](../../recommender/docs/10-roadmap.md) and the
-client parity matrix in
-[`web/docs/01-scope.md`](../../web/docs/01-scope.md) — the three sets describe the
-same sequence from three sides.
+The SDK-facing slice of the milestones, ordered by risk retired. The client
+parity matrix in [`web/docs/01-scope.md`](../../web/docs/01-scope.md) describes
+the same sequence from the UI side.
 
 | SDK milestone | Lands with | Why it is on this side of the line |
 | --- | --- | --- |
-| M1 — ports | recommender M1 (contract tag `v0.1.0`), web M2 | the sync worker needs the `reqwest` `InstanceApi`, the browser needs `gloo-net` + IndexedDB; neither can start without them |
-| M2 — feed and events | recommender M2, web M2 (Feed tab) | the Feed tab is the reason the client exists; it is wired in the first usable client, not after parity |
+| M1 — ports | web M2 | the sync worker needs the `reqwest` `InstanceApi`, the browser needs `gloo-net` + IndexedDB; neither can start without them |
 | M3 — parity surface | web M3, closing before web M5 | the remaining parity rows that need SDK state, not just new views |
 
 ## M0 — done
 
 State, commands, ports, the error model and the pure state transitions, with
-tests. No transports: `shell_sdk()` wires every port to `Unavailable`, so a view
+tests. No transports: `shell_sdk()` wires the ports to `Unavailable`, so a view
 that reaches for the network fails loudly. See
 [02-architecture.md](02-architecture.md).
 
@@ -28,44 +24,26 @@ Scope:
 
 - `InstanceApi` for both targets: `reqwest` (`native` feature, used by the sync
   worker) and `gloo-net` (`wasm` feature, used by the browser), one endpoint
-  surface, feature-gated. The split is the intent recorded in
-  `crates/client-core/src/lib.rs`; the feature flags themselves and the transport
-  modules land with this milestone;
-- `Discovery` over our API, both targets, including `meta` cached at boot and the
-  `426 client_too_old` path surfacing as `SdkError::ClientTooOld`;
+  surface, feature-gated;
+- `/api/v1/meta` capability negotiation over the instance transport, with the
+  Mastodon/Misskey protocol baselines as fallback;
 - `Persistence` on IndexedDB for one host's timeline, statuses, notifications,
-  accounts and emoji, plus the `DiscoveryMeta` slot, so `restore_home_timeline`
-  renders before the network answers;
+  accounts and emoji, so `restore_home_timeline` renders before the network
+  answers;
 - streaming: a `Streaming` implementation driving `StreamState` through
   `Connecting` → `Connected` → `Reconnecting { attempt }` → `Stopped`;
-- a `FakeInstance` in the test tree — a scripted `InstanceApi` +
-  `Discovery` + `FakeClock` — so every state transition is testable without a
-  browser or a network.
+- a `FakeInstance` in the test tree — a scripted `InstanceApi` + `FakeClock` — so
+  every state transition is testable without a browser or a network.
 
-**Exit:** `cargo test --workspace` drives sign-in, a timeline page, a feed page and
-a reconnect entirely through the fake ports; `cargo check --workspace --target
-wasm32-unknown-unknown` is green with the `wasm` feature; `recommender` and `web`
-both build against the working tree (the compatibility CI in
+**Exit:** `cargo test --workspace` drives sign-in, a timeline page and a reconnect
+entirely through the fake ports; `cargo check --workspace --target
+wasm32-unknown-unknown` is green with the `wasm` feature; `web` builds against the
+working tree (the compatibility CI in
 [03-contract.md](03-contract.md#compatibility-ci)).
 
 Risks retired: whether one endpoint surface really satisfies both targets, whether
 IndexedDB behaves behind the byte-oriented `Persistence` port, and whether
 streaming reconnection can be pure SDK state.
-
-## M2 — Feed loading and event reporting
-
-Scope: `load_feed` paging through the opaque cursor, `DismissItem` applied
-locally until the next refresh, `Degraded` flags surfaced verbatim, and
-`report_events` batching impressions/clicks/follows/dismissals with idempotency per
-`(item_id, kind, client_ts)`. Cache the feed snapshot so a reload keeps the tab
-instant.
-
-**Exit:** the Feed tab renders a real page from a real server through the SDK, a
-dismissal survives a route change and clears on refresh, and an offline reload
-renders the cached feed with its staleness visible.
-
-Risks retired: cursor stability across pages, and whether reporting events through
-the SDK (rather than from views) is enough to keep "what was shown" attributable.
 
 ## M3 — The rest of the parity surface
 

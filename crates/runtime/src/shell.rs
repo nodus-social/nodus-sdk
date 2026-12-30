@@ -1,4 +1,4 @@
-//! Wiring for the M0 shell: no instance, no discovery, memory cache, system clock.
+//! Wiring for the M0 shell: no instance, memory cache, system clock.
 //!
 //! The shell renders state and proves the shape of the SDK boundary before the
 //! transports exist. [`Unavailable`] fails every call with a clear error, so a view
@@ -13,8 +13,6 @@ use nodus_client_core::{
     SearchResults, Status, StreamKind,
 };
 use nodus_persist::MemoryPersistence;
-use nodus_shared::{AccountFeed, EventBatch, MeResponse, Meta, PostFeed, SyncSettings};
-use nodus_state::Discovery;
 
 use crate::clock::SystemClock;
 use crate::sdk::Sdk;
@@ -30,7 +28,7 @@ fn unavailable<T>() -> core::future::Ready<Result<T, Unavailable>> {
     core::future::ready(Err(Unavailable))
 }
 
-/// Stand-in for both ports while the client is a shell.
+/// Stand-in for the instance port while the client is a shell.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableBackend;
 
@@ -232,59 +230,11 @@ impl InstanceApi for UnavailableBackend {
     }
 }
 
-#[allow(
-    clippy::unused_async,
-    reason = "the traits are async; these stand-ins fail immediately"
-)]
-impl Discovery for UnavailableBackend {
-    type Error = Unavailable;
-
-    fn meta(&self) -> impl Future<Output = Result<Meta, Self::Error>> {
-        unavailable()
-    }
-
-    fn me(&self) -> impl Future<Output = Result<MeResponse, Self::Error>> {
-        unavailable()
-    }
-
-    fn feed(
-        &self,
-        _cursor: Option<&str>,
-    ) -> impl Future<Output = Result<AccountFeed, Self::Error>> {
-        unavailable()
-    }
-
-    fn posts(&self, _cursor: Option<&str>) -> impl Future<Output = Result<PostFeed, Self::Error>> {
-        unavailable()
-    }
-
-    fn refresh(&self, _feed_id: &str) -> impl Future<Output = Result<AccountFeed, Self::Error>> {
-        unavailable()
-    }
-
-    fn send_events(&self, _batch: &EventBatch) -> impl Future<Output = Result<(), Self::Error>> {
-        unavailable()
-    }
-
-    fn set_sync(
-        &self,
-        _enable: bool,
-        _telemetry_opt_in: bool,
-    ) -> impl Future<Output = Result<SyncSettings, Self::Error>> {
-        unavailable()
-    }
-}
-
 /// The SDK as the shell wires it: nothing real yet.
-pub type ShellSdk = Sdk<UnavailableBackend, UnavailableBackend, MemoryPersistence, SystemClock>;
+pub type ShellSdk = Sdk<UnavailableBackend, MemoryPersistence, SystemClock>;
 
 /// Builds the shell SDK.
 #[must_use]
 pub fn shell_sdk() -> ShellSdk {
-    Sdk::new(
-        UnavailableBackend,
-        UnavailableBackend,
-        MemoryPersistence::new(),
-        SystemClock,
-    )
+    Sdk::new(UnavailableBackend, MemoryPersistence::new(), SystemClock)
 }

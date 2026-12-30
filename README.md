@@ -8,9 +8,8 @@ The client is deliberately split in two:
 
 | Project | Owns |
 | --- | --- |
-| `sdk` (this repository) | Session, timelines, feed, streaming status, cache policy, transport traits, the Mastodon domain types |
+| `sdk` (this repository) | Session, timelines, streaming status, cache policy, transport traits, the Mastodon domain types |
 | `web` | Rendering that state, and turning user input into commands |
-| `recommender` | Recommendations, sync, storage |
 
 The web client renders SDK state and dispatches commands. It does not fetch, cache,
 paginate or decide *what* to show — otherwise the same logic would exist twice (once
@@ -20,14 +19,14 @@ for the browser, once for the sync worker) and drift.
 
 | Crate | Purpose |
 | --- | --- |
-| `nodus-shared` | Wire contract with our recommendation API (`AccountFeed`, `EventBatch`, `Meta`, errors). No I/O, no async, compiles for `wasm32` and `x86_64`. |
+| `nodus-shared` | Shared wire contract (`Meta`, API errors, contract versions). No I/O, no async, compiles for `wasm32` and `x86_64`. |
 | `nodus-client-core` | Implementation-agnostic model (`Actor`, `Post`, `Notification`, `Page`, …), the `InstanceApi`/`SyncApi` traits, and the command vocabulary. Mastodon's `Account`/`Status` names remain aliases. |
 | `nodus-protocol` | Canonical Nodus client protocol, REST/WS/SSE transports (`NodusInstance<T>`, `NodusHttpInstance`, `NodusBrowserInstance`), capability negotiation, batch requests, state sync, and typed events. Empty default features keep state crates transport-free. |
 | `nodus-mastodon` | Thin Mastodon REST compatibility adapter (`MastodonInstance<T>`) built on `nodus-protocol`, sanitizing Nodus-only params and falling back to local DOD filter/sort projections. |
 | `nodus-misskey` | Thin Misskey API compatibility adapter (`MisskeyInstance<T>`, `MisskeyHttpInstance`, `MisskeyBrowserInstance`) built on `nodus-protocol::rest`. |
 | `nodus-persist` | Cache port (`Persistence`, `CacheKey`), `MemoryPersistence`, and schema-versioned TTL-aware `VersionedPersistence<P>`. |
 | `nodus-state` | Observable state tree (`AppState`, `Handle` with `batch`/`set_if_changed`/per-key subs, `VectorDiff`), `LinkedChunk`/`GapToken`, bounded LRU `CacheLimits`, `PaginationState`, `SendQueueState`, and `SyncIndicator`. |
-| `nodus-runtime` | The state machine (`Sdk<I, D, P, C>`, `WeakSdk`), `SyncService`/`Driver`/`Scheduler` (with `OnlineState` and jittered backoff), and offline `SendQueue` runtime. |
+| `nodus-runtime` | The state machine (`Sdk<I, P, C>`, `WeakSdk`), `SyncService`/`Driver`/`Scheduler` (with `OnlineState` and jittered backoff), and offline `SendQueue` runtime. |
 | `nodus-client-sdk` | Nodus-first facade (`default = ["mastodon", "misskey"]`, `default-features = false` for Nodus-only), `AnyInstance::for_protocol`, and re-exports. |
 
 ## Nodus-first, with Mastodon & Misskey adapters
@@ -59,33 +58,29 @@ so external client authors get full fediverse compatibility out of the box; pass
 
 ## Ports (traits) and generics
 
-`Sdk` is generic over four ports, so the same logic runs in the browser, in native
+`Sdk` is generic over three ports, so the same logic runs in the browser, in native
 tests, and in tooling:
 
 ```rust
-pub struct Sdk<I, D, P, C> { /* ... */ }
+pub struct Sdk<I, P, C> { /* ... */ }
 
-//  I: InstanceApi — the Mastodon instance surface
-//  D: Discovery   — our recommendation API
+//  I: InstanceApi — the instance surface
 //  P: Persistence — cache (memory, IndexedDB, …)
 //  C: Clock       — time, so tests are deterministic
 ```
 
 | Port | Methods (summary) | wasm implementation | native implementation |
 | --- | --- | --- | --- |
-| `InstanceApi` | timelines, notifications, status/context, account, follow, post, delete | `gloo-net` (M1) | `reqwest` (M1, sync worker) |
-| `Discovery` | `meta`, `feed`, `refresh`, `send_events`, `set_sync` | `gloo-net` (M1) | `reqwest` (M1) |
+| `InstanceApi` | timelines, notifications, status/context, account, follow, post, delete, meta | `gloo-net` (M1) | `reqwest` (M1, sync worker) |
 | `Persistence` | `load`, `store`, `remove`, `clear` over bytes | IndexedDB (M1) | memory / filesystem (tests) |
 | `Clock` | `now_unix_millis` | system clock | `FixedClock` in tests |
 
-Two ports for two planes on purpose: the instance is the user's data plane
-(failures break timelines) and `Discovery` is our discovery plane (failures only
-weaken the Feed tab). Keeping them separate is why
-`SdkError::Instance` and `SdkError::Discovery` are distinct and why
-`SdkError::is_discovery_only()` can exist.
+`SdkError<I>` carries the instance transport error unchanged; cache and session
+failures are separate variants so a view can distinguish a transport outage from a
+cache miss.
 
 [`InstanceApi`]: crates/client-core/src/api.rs
-[`Sdk<I, D, P, C>`]: crates/client-sdk/src/sdk.rs
+[`Sdk<I, P, C>`]: crates/client-sdk/src/sdk.rs
 [`AppState`]: crates/client-sdk/src/state.rs
 [`Command`]: crates/client-sdk/src/command.rs
 
@@ -97,10 +92,7 @@ State is a tree of `Handle<T>` — `Rc<RefCell<T>>` plus a subscriber list:
 AppState
 ├── capabilities: Handle<Capabilities>
 ├── session:      Handle<Option<Session>>                       // host, account id, acct, scopes — never the token
-├── sync:         Handle<Option<SyncConsent>>
 ├── stream:       Handle<StreamState>                           // Disconnected | Connecting | Connected | Reconnecting{..} | Stopped
-├── feed:         Handle<FeedState>                             // items, cursor, generated_at, degraded, dismissed
-├── posts:        Handle<PostFeedState>
 ├── timelines:    Handle<HashMap<TimelineKey, TimelinePage>>    // status ids, cursor, LinkedChunk gaps
 ├── pages:        Handle<HashMap<PageKind, PageEntry>>
 ├── paginators:   Handle<HashMap<PageKind, PaginationState>>
@@ -126,9 +118,8 @@ Rules that keep it honest:
 
 ## How consumers depend on this repository
 
-The three projects are submodules of one superproject (`Nodus`), so this
-checkout always sits at `../sdk` relative to `recommender` and `web`. Consumers use
-plain path dependencies:
+The projects are submodules of one superproject (`Nodus`), so this checkout
+always sits at `../sdk` relative to `web`. Consumers use plain path dependencies:
 
 ```toml
 nodus-shared      = { path = "../sdk/crates/shared",      version = "0.1.0" }
@@ -170,9 +161,9 @@ so without them its code and tests are compiled and run by nothing.
 
 ## Status
 
-M0 (this commit): state, commands, ports, error model, and the pure state
-transitions, with tests. Transports, streaming, IndexedDB and the sync of feed
-impressions arrive in M1/M2; see [docs/04-roadmap.md](docs/04-roadmap.md).
+The SDK owns state, commands, ports, the error model, and the pure state
+transitions, with tests. Transports, streaming and persistence adapters arrive in
+M1/M3; see [docs/04-roadmap.md](docs/04-roadmap.md).
 
 See [docs/03-contract.md](docs/03-contract.md) for the contract and versioning
 rules, [docs/02-architecture.md](docs/02-architecture.md) for the state model, and
@@ -184,5 +175,4 @@ the ports.
 Nodus is not affiliated with, endorsed by, or sponsored by Mastodon GmbH.
 "Mastodon" is a trademark of Mastodon GmbH and is used in this repository only
 to describe compatibility; it is deliberately absent from the crate name
-(`nodus-client-core`, not `mastodon-*`). See
-[`recommender/docs/11-trademark.md`](../recommender/docs/11-trademark.md).
+(`nodus-client-core`, not `mastodon-*`).

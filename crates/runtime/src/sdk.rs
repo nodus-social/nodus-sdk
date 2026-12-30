@@ -1,4 +1,4 @@
-//! The SDK itself: one generic state machine over four ports.
+//! The SDK itself: one generic state machine over three ports.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -17,11 +17,10 @@ use nodus_client_core::model::{
 use nodus_client_core::{InstanceApi, StreamKind};
 use nodus_persist::{CacheKey, Persistence};
 use nodus_protocol::Capabilities;
-use nodus_shared::{AccountFeed, EventBatch, PostFeed};
 use nodus_state::page::{PageEntry, PageItems, PageKind, PaginationState};
 use nodus_state::{
-    AppState, CacheLimits, CacheStats, Command, Discovery, FeedState, LruIndex, PostFeedState,
-    Session, StreamState, SyncConsent, Timeline, TimelineKey, TimelinePage, TimelineRequest,
+    AppState, CacheLimits, CacheStats, Command, LruIndex, Session, StreamState, Timeline,
+    TimelineKey, TimelinePage, TimelineRequest,
 };
 
 use nodus_client_core::model::Conversation;
@@ -49,9 +48,7 @@ const TIMELINE_PAGE: u16 = 10;
 pub struct Drive {
     /// One timeline page was requested.
     pub timeline: bool,
-    /// One feed page was requested.
-    pub feed: bool,
-    /// At least one of them failed, so the driver recorded a failure.
+    /// The timeline request failed, so the driver recorded a failure.
     pub failed: bool,
 }
 
@@ -59,17 +56,16 @@ impl Drive {
     /// Whether the tick did nothing, which is the common case.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        !self.timeline && !self.feed
+        !self.timeline
     }
 }
 
 /// Client-side state machine.
 ///
-/// Generic over its four ports so the same logic runs in the browser, in native
+/// Generic over its three ports so the same logic runs in the browser, in native
 /// tests, and in tooling:
 ///
-/// * `I` — the Mastodon instance ([`InstanceApi`]);
-/// * `D` — our recommendation API ([`Discovery`]);
+/// * `I` — the instance ([`InstanceApi`]);
 /// * `P` — the cache ([`Persistence`]);
 /// * `C` — time ([`Clock`]).
 ///
@@ -77,9 +73,8 @@ impl Drive {
 /// [`Command`], or is [`Sdk::dispatch`] itself. Views cannot reach the ports: they
 /// only see [`Sdk::state`].
 #[derive(Debug)]
-pub struct Sdk<I, D, P, C> {
+pub struct Sdk<I, P, C> {
     pub(crate) instance: I,
-    discovery: D,
     pub(crate) persistence: P,
     pub(crate) clock: C,
     pub(crate) state: AppState,
@@ -98,15 +93,15 @@ pub struct Sdk<I, D, P, C> {
 
 /// Weak handle to a shared [`Sdk`], preventing strong-reference cycles in long-lived
 /// browser callbacks (inspired by `matrix-sdk::WeakClient`).
-pub struct WeakSdk<I, D, P, C>(std::rc::Weak<Sdk<I, D, P, C>>);
+pub struct WeakSdk<I, P, C>(std::rc::Weak<Sdk<I, P, C>>);
 
-impl<I, D, P, C> Clone for WeakSdk<I, D, P, C> {
+impl<I, P, C> Clone for WeakSdk<I, P, C> {
     fn clone(&self) -> Self {
         Self(std::rc::Weak::clone(&self.0))
     }
 }
 
-impl<I, D, P, C> std::fmt::Debug for WeakSdk<I, D, P, C> {
+impl<I, P, C> std::fmt::Debug for WeakSdk<I, P, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("WeakSdk")
             .field(&self.0.strong_count())
@@ -114,26 +109,25 @@ impl<I, D, P, C> std::fmt::Debug for WeakSdk<I, D, P, C> {
     }
 }
 
-impl<I, D, P, C> WeakSdk<I, D, P, C> {
+impl<I, P, C> WeakSdk<I, P, C> {
     /// Upgrades to a strong [`std::rc::Rc<Sdk>`] if the SDK is still alive.
     #[must_use]
-    pub fn upgrade(&self) -> Option<std::rc::Rc<Sdk<I, D, P, C>>> {
+    pub fn upgrade(&self) -> Option<std::rc::Rc<Sdk<I, P, C>>> {
         self.0.upgrade()
     }
 }
 
-impl<I, D, P, C> Sdk<I, D, P, C> {
+impl<I, P, C> Sdk<I, P, C> {
     /// Downgrades a shared SDK reference into a [`WeakSdk`].
     #[must_use]
-    pub fn downgrade(this: &std::rc::Rc<Self>) -> WeakSdk<I, D, P, C> {
+    pub fn downgrade(this: &std::rc::Rc<Self>) -> WeakSdk<I, P, C> {
         WeakSdk(std::rc::Rc::downgrade(this))
     }
 
     /// Builds an SDK from its ports.
-    pub fn new(instance: I, discovery: D, persistence: P, clock: C) -> Self {
+    pub fn new(instance: I, persistence: P, clock: C) -> Self {
         Self {
             instance,
-            discovery,
             persistence,
             clock,
             state: AppState::default(),
@@ -182,7 +176,7 @@ impl<I, D, P, C> Sdk<I, D, P, C> {
     }
 }
 
-impl<I, D, P, C> Sdk<I, D, P, C>
+impl<I, P, C> Sdk<I, P, C>
 where
     P: Persistence,
 {
@@ -485,12 +479,9 @@ where
     /// handle itself to the caller so an account switch can replace it in the
     /// same transition.
     fn clear_session_state(&self) {
-        // Consent and capabilities belong to the session we just forgot.
+        // Capabilities belong to the session we just forgot.
         self.state.capabilities.set(Capabilities::mastodon());
-        self.state.sync.set(None);
         self.state.stream.set(StreamState::Disconnected);
-        self.state.feed.set(FeedState::default());
-        self.state.posts.set(PostFeedState::default());
         // Replace the maps rather than clearing them in place, so subscribers
         // see exactly one notification.
         self.page_lru.borrow_mut().clear();
@@ -512,19 +503,6 @@ where
     #[allow(clippy::too_many_lines)]
     pub fn dispatch(&self, command: Command) {
         match command {
-            Command::FeedLoaded(feed) => self.state.feed.update(|state| state.replace(feed)),
-            Command::FeedExtended(feed) => self.state.feed.update(|state| state.extend(feed)),
-            Command::DismissItem { item_id } => {
-                self.state.feed.update(|state| state.dismiss(item_id));
-            }
-            Command::ClearFeed => self.state.feed.set(FeedState::default()),
-            Command::PostsLoaded { feed, append } => self.state.posts.update(|state| {
-                if append {
-                    state.extend(feed);
-                } else {
-                    state.replace(feed);
-                }
-            }),
             Command::StreamChanged(stream) => {
                 // Reconnecting means events were missed, not that the pages are wrong: the
                 // items stay readable and stop claiming to be current, so the next visit
@@ -540,7 +518,6 @@ where
                 }
                 self.state.stream.set(stream);
             }
-            Command::SyncChanged(consent) => self.state.sync.set(Some(consent)),
             Command::SignedIn(session) => {
                 let account_changed = self.state.session.with(|current| {
                     current.as_ref().is_none_or(|current| {
@@ -753,10 +730,9 @@ fn references_status(status: &Status, id: &str) -> bool {
     status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
 }
 
-impl<I, D, P, C> Sdk<I, D, P, C>
+impl<I, P, C> Sdk<I, P, C>
 where
     I: InstanceApi,
-    D: Discovery,
     P: Persistence,
     C: Clock,
 {
@@ -783,7 +759,6 @@ where
         let plan = driver.plan(now);
         let epoch = self.session_epoch.get();
         let mut timeline_ok = false;
-        let mut feed_ok = false;
 
         if plan.load_timeline {
             report.timeline = true;
@@ -802,21 +777,8 @@ where
             }
         }
 
-        if plan.refresh_feed {
-            report.feed = true;
-            driver.record_attempt(now);
-            if self.load_feed(None).await.is_ok() {
-                feed_ok = true;
-            } else {
-                report.failed = true;
-            }
-            if self.session_epoch.get() != epoch {
-                return report;
-            }
-        }
-
         if !report.is_empty() {
-            driver.record_cycle(now, timeline_ok, feed_ok, report.failed);
+            driver.record_cycle(now, timeline_ok, report.failed);
         }
 
         report
@@ -841,7 +803,7 @@ where
         &self,
         host: &str,
         token_scopes: Vec<String>,
-    ) -> Result<Session, SdkError<I::Error, D::Error>> {
+    ) -> Result<Session, SdkError<I::Error>> {
         let account = self
             .instance
             .verify_credentials()
@@ -860,7 +822,7 @@ where
     /// Ends the session: clears state and cached data.
     ///
     /// Token revocation stays with the caller, which owns the token.
-    pub async fn sign_out(&self) -> Result<(), SdkError<I::Error, D::Error>> {
+    pub async fn sign_out(&self) -> Result<(), SdkError<I::Error>> {
         self.dispatch(Command::SignedOut);
         self.persistence
             .clear()
@@ -877,7 +839,7 @@ where
         request: TimelineRequest<'_>,
         cursor: Option<&str>,
         limit: u16,
-    ) -> Result<TimelinePage, SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<TimelinePage, SdkError<<I as InstanceApi>::Error>> {
         let params = cursor.map_or_else(
             || PageParams::first(limit),
             |cursor| PageParams::after(cursor, limit),
@@ -933,7 +895,7 @@ where
         &self,
         request: TimelineRequest<'_>,
         limit: u16,
-    ) -> Result<Option<nodus_state::GapToken>, SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<Option<nodus_state::GapToken>, SdkError<<I as InstanceApi>::Error>> {
         let params = PageParams::first(limit);
         let epoch = self.session_epoch.get();
         let page = match &request {
@@ -983,7 +945,7 @@ where
         request: TimelineRequest<'_>,
         gap_id: u64,
         limit: u16,
-    ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<bool, SdkError<<I as InstanceApi>::Error>> {
         let key = request.key();
         let Some(max_id) = self.state.timelines.with(|timelines| {
             timelines
@@ -1313,7 +1275,7 @@ where
         cursor: Option<&str>,
         limit: u16,
         ttl_ms: i64,
-    ) -> Result<Option<TimelinePage>, SdkError<I::Error, D::Error>> {
+    ) -> Result<Option<TimelinePage>, SdkError<I::Error>> {
         struct TimelineFlightGuard<'a> {
             set: &'a RefCell<HashSet<(TimelineKey, Option<String>)>>,
             key: (TimelineKey, Option<String>),
@@ -1363,134 +1325,6 @@ where
         Ok(Some(page))
     }
 
-    /// Loads one page of the recommendation feed and applies it.
-    pub async fn load_feed(
-        &self,
-        cursor: Option<&str>,
-    ) -> Result<AccountFeed, SdkError<I::Error, D::Error>> {
-        let epoch = self.session_epoch.get();
-        let feed = self
-            .discovery
-            .feed(cursor)
-            .await
-            .map_err(SdkError::Discovery)?;
-        if self.session_epoch.get() != epoch {
-            return Ok(feed);
-        }
-        if cursor.is_some() {
-            self.dispatch(Command::FeedExtended(feed.clone()));
-        } else {
-            self.dispatch(Command::FeedLoaded(feed.clone()));
-        }
-        Ok(feed)
-    }
-
-    /// Asks the server for a *new* snapshot, superseding `feed_id`.
-    ///
-    /// `load_feed(None)` is a read and the server may answer it from the snapshot it
-    /// handed out minutes ago — correct for a page load, useless for a refresh the
-    /// user asked for. This names the snapshot being left behind, so the server knows
-    /// the client is not merely re-rendering: it ranks again and the old snapshot stays
-    /// continuable until its own lifetime ends (see `recommender/docs/07-api.md`).
-    pub async fn refresh_feed(
-        &self,
-        feed_id: &str,
-    ) -> Result<AccountFeed, SdkError<I::Error, D::Error>> {
-        let epoch = self.session_epoch.get();
-        let feed = self
-            .discovery
-            .refresh(feed_id)
-            .await
-            .map_err(SdkError::Discovery)?;
-        if self.session_epoch.get() != epoch {
-            return Ok(feed);
-        }
-        self.dispatch(Command::FeedLoaded(feed.clone()));
-        Ok(feed)
-    }
-
-    /// Loads one page of recommended posts and applies it.
-    ///
-    /// `append` is the caller's claim that the cursor continues the current list;
-    /// a first page replaces it, because a new snapshot and an old one are different
-    /// answers to the same question.
-    pub async fn load_posts(
-        &self,
-        cursor: Option<&str>,
-    ) -> Result<PostFeed, SdkError<I::Error, D::Error>> {
-        let epoch = self.session_epoch.get();
-        let feed = self
-            .discovery
-            .posts(cursor)
-            .await
-            .map_err(SdkError::Discovery)?;
-        if self.session_epoch.get() != epoch {
-            return Ok(feed);
-        }
-        self.dispatch(Command::PostsLoaded {
-            feed: feed.clone(),
-            append: cursor.is_some(),
-        });
-        Ok(feed)
-    }
-
-    /// Reports a batch of interactions.
-    pub async fn report_events(
-        &self,
-        batch: EventBatch,
-    ) -> Result<(), SdkError<I::Error, D::Error>> {
-        self.discovery
-            .send_events(&batch)
-            .await
-            .map_err(SdkError::Discovery)
-    }
-
-    /// Turns server-side sync on or off; telemetry is a separate consent.
-    ///
-    /// The state changes only after the server accepted it, and records the
-    /// settings the server returned: a toggle that flips on a failed request, or
-    /// a request recorded instead of the answer, would claim a consent the
-    /// server never confirmed.
-    pub async fn set_sync(
-        &self,
-        enable: bool,
-        telemetry_opt_in: bool,
-    ) -> Result<(), SdkError<I::Error, D::Error>> {
-        let epoch = self.session_epoch.get();
-        let settings = self
-            .discovery
-            .set_sync(enable, telemetry_opt_in)
-            .await
-            .map_err(SdkError::Discovery)?;
-        if self.session_epoch.get() != epoch {
-            return Ok(());
-        }
-        self.dispatch(Command::SyncChanged(SyncConsent {
-            enabled: settings.sync_enabled,
-            telemetry_opt_in: settings.telemetry_opt_in,
-        }));
-        Ok(())
-    }
-
-    /// Asks the server what it holds for this account and records the answer.
-    ///
-    /// Called when Settings opens, so the toggle describes the server's state rather
-    /// than the state of this tab: another browser (or a revocation) is invisible to
-    /// us otherwise.
-    pub async fn load_sync_consent(&self) -> Result<SyncConsent, SdkError<I::Error, D::Error>> {
-        let epoch = self.session_epoch.get();
-        let me = self.discovery.me().await.map_err(SdkError::Discovery)?;
-        let consent = SyncConsent {
-            enabled: me.sync_enabled,
-            telemetry_opt_in: me.telemetry_opt_in,
-        };
-        if self.session_epoch.get() != epoch {
-            return Ok(consent);
-        }
-        self.dispatch(Command::SyncChanged(consent));
-        Ok(consent)
-    }
-
     /// Reads what this server can do and records it.
     ///
     /// Called once per session, before the first screen that could use an extension.
@@ -1508,9 +1342,9 @@ where
     /// does not serve Nodus's meta endpoint.
     pub async fn load_capabilities_with_fallback(&self, fallback: Capabilities) -> Capabilities {
         let epoch = self.session_epoch.get();
-        let capabilities = match self.discovery.meta().await {
-            Ok(meta) => Capabilities::from_parts(meta.contract, &meta.features),
-            Err(_) => fallback,
+        let capabilities = match self.instance.meta().await {
+            Ok(Some(meta)) => Capabilities::from_parts(meta.contract, &meta.features),
+            _ => fallback,
         };
         if self.session_epoch.get() != epoch {
             return capabilities;
@@ -1577,10 +1411,7 @@ where
 
     /// Persists the signed-in account's home timeline, so the next boot renders
     /// before the network. Does nothing while signed out.
-    pub async fn cache_home_timeline(
-        &self,
-        host: &str,
-    ) -> Result<(), SdkError<I::Error, D::Error>> {
+    pub async fn cache_home_timeline(&self, host: &str) -> Result<(), SdkError<I::Error>> {
         let Some(account_id) = self.session_account_id() else {
             return Ok(());
         };
@@ -1637,10 +1468,10 @@ where
     }
 }
 
-impl<I, D, P, C> Sdk<I, D, P, C>
+impl<I, P, C> Sdk<I, P, C>
 where
     // Every action trait reports through the instance's own error: one error type per
-    // transport, so a caller matches on `SdkError` rather than on four failure shapes.
+    // transport, so a caller matches on `SdkError` rather than on several failure shapes.
     I: InstanceApi
         + Browse<Error = <I as InstanceApi>::Error>
         + AccountActions<Error = <I as InstanceApi>::Error>
@@ -1648,7 +1479,6 @@ where
         + ScheduleActions<Error = <I as InstanceApi>::Error>
         + FilterActions<Error = <I as InstanceApi>::Error>
         + HighlightActions<Error = <I as InstanceApi>::Error>,
-    D: Discovery,
     P: Persistence,
     C: Clock,
 {
@@ -1666,7 +1496,7 @@ where
         id: &str,
         cursor: Option<&str>,
         limit: u16,
-    ) -> Result<TimelinePage, SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<TimelinePage, SdkError<<I as InstanceApi>::Error>> {
         self.load_timeline(TimelineRequest::List(id), cursor, limit)
             .await
     }
@@ -1684,7 +1514,7 @@ where
         &self,
         kind: PageKind,
         limit: u16,
-    ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<bool, SdkError<<I as InstanceApi>::Error>> {
         let state = self.pagination_state(&kind);
         if state.is_loading() || matches!(state, PaginationState::HitEnd) {
             return Ok(false);
@@ -1706,7 +1536,7 @@ where
         cursor: Option<&str>,
         limit: u16,
         ttl_ms: i64,
-    ) -> Result<bool, SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<bool, SdkError<<I as InstanceApi>::Error>> {
         struct FlightGuard<'a> {
             set: &'a RefCell<HashSet<(PageKind, Option<String>)>>,
             key: (PageKind, Option<String>),
@@ -1803,7 +1633,7 @@ where
         &self,
         local: bool,
         params: PageParams,
-    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error>> {
         let offset: u32 = params
             .max_id
             .as_deref()
@@ -1828,7 +1658,7 @@ where
     async fn settings_items(
         &self,
         kind: &PageKind,
-    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error>> {
         let answer = if matches!(kind, PageKind::Filters) {
             let items = InstanceApi::filters(&self.instance)
                 .await
@@ -1857,7 +1687,7 @@ where
         &self,
         kind: &PageKind,
         params: PageParams,
-    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error, D::Error>> {
+    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error>> {
         let answer = match kind {
             PageKind::Notifications => {
                 let page = self
@@ -2043,7 +1873,7 @@ where
 #[cfg(test)]
 mod tests;
 
-impl<I, D, P, C> Reads for Sdk<I, D, P, C>
+impl<I, P, C> Reads for Sdk<I, P, C>
 where
     I: InstanceApi
         + Browse<Error = <I as InstanceApi>::Error>

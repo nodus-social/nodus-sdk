@@ -1,6 +1,6 @@
 [package]
 name = "nodus-shared"
-description = "Wire contract between the recommendation API and its clients"
+description = "Shared wire contract for the Nodus meta handshake and API error envelope"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

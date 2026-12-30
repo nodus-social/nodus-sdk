@@ -8,25 +8,25 @@ fn a_plain_mastodon_instance_serves_its_baseline_but_no_extensions() {
     assert_eq!(capabilities.provider(), Provider::Mastodon);
     assert!(!capabilities.knows_extensions());
     assert!(!capabilities.supports(Feature::Batch));
-    assert!(!capabilities.supports_all(&[Feature::Events]));
+    assert!(!capabilities.supports_all(&[Feature::Pages]));
 }
 
 #[test]
 fn unknown_server_features_are_retained_rather_than_rejected() {
     let meta = serde_json::json!({
         "contract": "0.2.0",
-        "features": ["batch", "telepathy", "events", "pages"]
+        "features": ["batch", "telepathy", "pages"]
     });
     let capabilities = Capabilities::from_meta(&meta).expect("meta");
     assert_eq!(capabilities.contract, "0.2.0");
     assert_eq!(
         capabilities.features.iter().collect::<Vec<_>>(),
-        vec![Feature::Batch, Feature::Events, Feature::Pages]
+        vec![Feature::Batch, Feature::Pages]
     );
     assert_eq!(capabilities.unknown, vec!["telepathy".to_owned()]);
     assert!(capabilities.supports(Feature::Batch));
     assert!(capabilities.supports(Feature::Pages));
-    assert!(!capabilities.supports(Feature::SyncToken));
+    assert!(!capabilities.supports(Feature::Polls));
 }
 
 #[test]
@@ -188,9 +188,9 @@ fn a_nodus_payload_with_every_name_leaves_nothing_unknown() {
         .iter()
         .map(|feature| feature.as_str().to_owned())
         .collect();
-    assert_eq!(names.len(), 75);
+    assert_eq!(names.len(), 72);
     let capabilities = Capabilities::from_published(&names);
-    assert_eq!(capabilities.features.len(), 75);
+    assert_eq!(capabilities.features.len(), 72);
     assert_eq!(capabilities.unknown, Vec::<String>::new());
     assert_eq!(
         capabilities.features,

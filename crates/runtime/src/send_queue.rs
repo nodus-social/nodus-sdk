@@ -9,7 +9,7 @@ use nodus_client_core::InstanceApi;
 use nodus_client_core::model::LocalId;
 use nodus_persist::{CacheKey, Persistence};
 use nodus_state::{
-    Command, Discovery, LocalEchoStatus, QueuedAction, QueuedItem, SendErrorKind, SendQueueState,
+    Command, LocalEchoStatus, QueuedAction, QueuedItem, SendErrorKind, SendQueueState,
 };
 
 use crate::clock::Clock;
@@ -55,10 +55,9 @@ pub struct SendQueueReport {
     pub remaining: usize,
 }
 
-impl<I, D, P, C> Sdk<I, D, P, C>
+impl<I, P, C> Sdk<I, P, C>
 where
     I: InstanceApi,
-    D: Discovery,
     P: Persistence,
     C: Clock,
 {
@@ -71,10 +70,7 @@ where
         })
     }
 
-    async fn persist_send_queue(
-        &self,
-        state: &SendQueueState,
-    ) -> Result<(), SdkError<I::Error, D::Error>> {
+    async fn persist_send_queue(&self, state: &SendQueueState) -> Result<(), SdkError<I::Error>> {
         let Some(key) = self.send_queue_key() else {
             return Ok(());
         };
@@ -103,10 +99,7 @@ where
     }
 
     /// Enqueues an outgoing write action with a stable `txn_id`, updates state, and persists it.
-    pub async fn enqueue_action(
-        &self,
-        action: QueuedAction,
-    ) -> Result<String, SdkError<I::Error, D::Error>> {
+    pub async fn enqueue_action(&self, action: QueuedAction) -> Result<String, SdkError<I::Error>> {
         self.enqueue_dependent_action(action, None).await
     }
 
@@ -115,7 +108,7 @@ where
         &self,
         mut action: QueuedAction,
         parent_txn_id: Option<String>,
-    ) -> Result<String, SdkError<I::Error, D::Error>> {
+    ) -> Result<String, SdkError<I::Error>> {
         let txn_id = match &mut action {
             QueuedAction::PostStatus(draft) => {
                 let id = draft
@@ -155,10 +148,7 @@ where
     }
 
     /// Unwedges a failed item and clears the queue's wedged/paused flags so flushing resumes.
-    pub async fn unwedge_send_queue_item(
-        &self,
-        txn_id: &str,
-    ) -> Result<bool, SdkError<I::Error, D::Error>> {
+    pub async fn unwedge_send_queue_item(&self, txn_id: &str) -> Result<bool, SdkError<I::Error>> {
         let mut next = self.state.send_queue.get();
         if !next.unwedge(txn_id) {
             return Ok(false);
@@ -172,7 +162,7 @@ where
     pub async fn abort_send_queue_item(
         &self,
         txn_id: &str,
-    ) -> Result<Vec<String>, SdkError<I::Error, D::Error>> {
+    ) -> Result<Vec<String>, SdkError<I::Error>> {
         let mut next = self.state.send_queue.get();
         let removed = next.abort_with_dependents(txn_id);
         if removed.is_empty() {
@@ -185,7 +175,7 @@ where
 
     /// Restores queued items for the active session from persistence, resetting any
     /// interrupted `Sending` items back to `Pending`.
-    pub async fn restore_send_queue(&self) -> Result<usize, SdkError<I::Error, D::Error>> {
+    pub async fn restore_send_queue(&self) -> Result<usize, SdkError<I::Error>> {
         let Some(key) = self.send_queue_key() else {
             return Ok(0);
         };
@@ -206,10 +196,7 @@ where
     }
 
     /// Marks a failed item back to `Pending` so the next flush retries it.
-    pub async fn retry_send_queue_item(
-        &self,
-        txn_id: &str,
-    ) -> Result<bool, SdkError<I::Error, D::Error>> {
+    pub async fn retry_send_queue_item(&self, txn_id: &str) -> Result<bool, SdkError<I::Error>> {
         let mut next = self.state.send_queue.get();
         if !next.retry(txn_id) {
             return Ok(false);
@@ -220,10 +207,7 @@ where
     }
 
     /// Cancels and removes an item from the queue.
-    pub async fn cancel_send_queue_item(
-        &self,
-        txn_id: &str,
-    ) -> Result<bool, SdkError<I::Error, D::Error>> {
+    pub async fn cancel_send_queue_item(&self, txn_id: &str) -> Result<bool, SdkError<I::Error>> {
         let mut next = self.state.send_queue.get();
         if !next.remove(txn_id) {
             return Ok(false);
@@ -657,52 +641,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct NoDiscovery;
-    impl Discovery for NoDiscovery {
-        type Error = String;
-        fn meta(&self) -> impl core::future::Future<Output = Result<nodus_shared::Meta, String>> {
-            core::future::ready(Err("unused".to_owned()))
-        }
-        fn feed(
-            &self,
-            _cursor: Option<&str>,
-        ) -> impl core::future::Future<Output = Result<nodus_shared::AccountFeed, String>> {
-            core::future::ready(Err("unused".to_owned()))
-        }
-        fn refresh(
-            &self,
-            _feed_id: &str,
-        ) -> impl core::future::Future<Output = Result<nodus_shared::AccountFeed, String>> {
-            core::future::ready(Err("unused".to_owned()))
-        }
-        fn posts(
-            &self,
-            _cursor: Option<&str>,
-        ) -> impl core::future::Future<Output = Result<nodus_shared::PostFeed, String>> {
-            core::future::ready(Err("unused".to_owned()))
-        }
-        fn send_events(
-            &self,
-            _batch: &nodus_shared::EventBatch,
-        ) -> impl core::future::Future<Output = Result<(), String>> {
-            core::future::ready(Ok(()))
-        }
-        fn me(
-            &self,
-        ) -> impl core::future::Future<Output = Result<nodus_shared::MeResponse, String>> {
-            core::future::ready(Err("unused".to_owned()))
-        }
-        fn set_sync(
-            &self,
-            _enable: bool,
-            _telemetry_opt_in: bool,
-        ) -> impl core::future::Future<Output = Result<nodus_shared::SyncSettings, String>>
-        {
-            core::future::ready(Err("unused".to_owned()))
-        }
-    }
-
     fn block_on<F: core::future::Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);
         let mut ctx = core::task::Context::from_waker(core::task::Waker::noop());
@@ -748,7 +686,6 @@ mod tests {
 
         let sdk = Sdk::new(
             instance.clone(),
-            NoDiscovery,
             SharedPersist(Rc::clone(&persistence)),
             FixedClock::at(1000),
         );
@@ -783,7 +720,6 @@ mod tests {
         // Reload into a fresh SDK sharing the same persistence store.
         let reloaded = Sdk::new(
             instance.clone(),
-            NoDiscovery,
             SharedPersist(persistence),
             FixedClock::at(2000),
         );

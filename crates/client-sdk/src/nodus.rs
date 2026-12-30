@@ -59,12 +59,12 @@ mod tests {
     fn capabilities_read_feature_names() {
         let answer = Capabilities::from_meta(&serde_json::json!({
             "contract": "nodus-1",
-            "features": ["batch", "events", "state_sync"]
+            "features": ["batch", "pages", "state_sync"]
         }))
         .expect("capabilities");
         assert!(answer.supports(Feature::Batch));
-        assert!(answer.supports(Feature::Events));
-        assert!(!answer.supports(Feature::SyncToken));
+        assert!(answer.supports(Feature::Pages));
+        assert!(!answer.supports(Feature::Polls));
     }
 
     #[test]

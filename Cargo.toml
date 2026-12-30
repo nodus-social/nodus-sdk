@@ -6,7 +6,6 @@ members = [
     "crates/mastodon",
     "crates/misskey",
     "crates/nodus",
-    "crates/discovery",
     "crates/persist",
     "crates/state",
     "crates/runtime",
@@ -27,7 +26,6 @@ nodus-client-core = { path = "crates/client-core", version = "0.1.0" }
 nodus-mastodon = { path = "crates/mastodon", version = "0.1.0" }
 nodus-misskey = { path = "crates/misskey", version = "0.1.0" }
 nodus-protocol = { path = "crates/nodus", version = "0.1.0" }
-nodus-discovery = { path = "crates/discovery", version = "0.1.0" }
 nodus-persist = { path = "crates/persist", version = "0.1.0" }
 nodus-state = { path = "crates/state", version = "0.1.0" }
 nodus-runtime = { path = "crates/runtime", version = "0.1.0" }

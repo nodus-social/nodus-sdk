@@ -18,8 +18,8 @@ native = ["dep:reqwest", "nodus-protocol/native"]
 wasm = ["nodus-protocol/wasm"]
 
 [dependencies]
-nodus-discovery = { workspace = true }
 nodus-client-core = { workspace = true }
+nodus-shared = { workspace = true }
 nodus-persist = { workspace = true }
 nodus-protocol = { workspace = true }
 nodus-runtime = { workspace = true }

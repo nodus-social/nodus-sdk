@@ -13,7 +13,6 @@ fn plan_at(
 ) -> Plan {
     let budget = Budget {
         last_timeline_success: last_success,
-        last_feed_success: last_success,
         last_attempt,
         failures,
         stream,
@@ -22,13 +21,12 @@ fn plan_at(
 }
 
 #[test]
-fn missing_success_plans_both_loads() {
+fn missing_success_plans_a_load() {
     let now = Instant::now();
 
     let plan = plan_at(now, None, None, 0, StreamPhase::Connected);
 
     assert!(plan.load_timeline);
-    assert!(plan.refresh_feed);
 }
 
 #[test]
@@ -41,41 +39,16 @@ fn fresh_success_plans_nothing() {
     let plan = plan_at(now, Some(success), Some(base), 0, StreamPhase::Connected);
 
     assert!(!plan.load_timeline);
-    assert!(!plan.refresh_feed);
 }
 
 #[test]
-fn timeline_goes_stale_before_the_feed() {
-    let base = Instant::now();
-    let now = base + Duration::from_secs(301);
-
-    // 301s is past TIMELINE_STALE (300s) but short of FEED_STALE (600s).
-    let plan = plan_at(now, Some(base), Some(base), 0, StreamPhase::Connected);
-
-    assert!(plan.load_timeline);
-    assert!(!plan.refresh_feed);
-}
-
-#[test]
-fn feed_goes_stale_at_ten_minutes() {
-    let base = Instant::now();
-    let now = base + Duration::from_secs(601);
-
-    let plan = plan_at(now, Some(base), Some(base), 0, StreamPhase::Connected);
-
-    assert!(plan.load_timeline);
-    assert!(plan.refresh_feed);
-}
-
-#[test]
-fn attempt_gap_suppresses_both_flags_but_keeps_retry() {
+fn attempt_gap_suppresses_the_flag_but_keeps_retry() {
     let base = Instant::now();
 
     // Attempted just now and failed twice: no flag, but still a wake-up time.
     let plan = plan_at(base, None, Some(base), 2, StreamPhase::Connected);
 
     assert!(!plan.load_timeline);
-    assert!(!plan.refresh_feed);
     assert_eq!(plan.retry_in, Some(Duration::from_secs(8)));
 }
 
@@ -87,7 +60,6 @@ fn attempt_gap_expires_after_one_second() {
     let plan = plan_at(now, None, Some(base), 0, StreamPhase::Connected);
 
     assert!(plan.load_timeline);
-    assert!(plan.refresh_feed);
 }
 
 #[test]
@@ -99,7 +71,6 @@ fn future_success_is_treated_as_stale() {
     let plan = plan_at(base, Some(ahead), None, 0, StreamPhase::Connected);
 
     assert!(plan.load_timeline);
-    assert!(plan.refresh_feed);
 }
 
 #[test]
@@ -112,7 +83,6 @@ fn future_attempt_blocks_the_gap() {
     let plan = plan_at(base, None, Some(ahead), 0, StreamPhase::Connected);
 
     assert!(!plan.load_timeline);
-    assert!(!plan.refresh_feed);
 }
 
 #[test]
@@ -195,38 +165,6 @@ fn reconnect_stops_doubling_at_the_cap() {
 }
 
 #[test]
-fn recent_timeline_success_does_not_mask_stale_feed() {
-    let base = Instant::now();
-    let timeline_at = base + TIMELINE_STALE;
-    let now = base + FEED_STALE;
-
-    let budget = Budget {
-        last_timeline_success: Some(timeline_at),
-        last_feed_success: Some(base),
-        last_attempt: Some(timeline_at),
-        failures: 0,
-        stream: StreamPhase::Connected,
-    };
-    let plan = Scheduler::new().plan(now, &budget);
-
-    assert!(plan.load_timeline);
-    assert!(plan.refresh_feed);
-
-    // Even 10s after a timeline refresh, a feed older than FEED_STALE is still due.
-    let recent_timeline = base + FEED_STALE.saturating_sub(Duration::from_secs(10));
-    let just_feed_stale = Budget {
-        last_timeline_success: Some(recent_timeline),
-        last_feed_success: Some(base),
-        last_attempt: Some(recent_timeline),
-        failures: 0,
-        stream: StreamPhase::Connected,
-    };
-    let plan = Scheduler::new().plan(now, &just_feed_stale);
-    assert!(!plan.load_timeline);
-    assert!(plan.refresh_feed);
-}
-
-#[test]
 fn retry_backoff_gates_stale_loads_until_retry_in_elapses() {
     let base = Instant::now();
 
@@ -239,7 +177,6 @@ fn retry_backoff_gates_stale_loads_until_retry_in_elapses() {
         StreamPhase::Connected,
     );
     assert!(!too_soon.load_timeline);
-    assert!(!too_soon.refresh_feed);
     assert_eq!(too_soon.retry_in, Some(Duration::from_secs(8)));
 
     // At +7s, still inside 8s backoff.
@@ -251,7 +188,6 @@ fn retry_backoff_gates_stale_loads_until_retry_in_elapses() {
         StreamPhase::Connected,
     );
     assert!(!still_waiting.load_timeline);
-    assert!(!still_waiting.refresh_feed);
 
     // At +8s, backoff has elapsed and stale loads become due.
     let ready = plan_at(
@@ -262,5 +198,4 @@ fn retry_backoff_gates_stale_loads_until_retry_in_elapses() {
         StreamPhase::Connected,
     );
     assert!(ready.load_timeline);
-    assert!(ready.refresh_feed);
 }

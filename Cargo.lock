@@ -585,6 +585,7 @@ dependencies = [
 name = "nodus-client-core"
 version = "0.1.0"
 dependencies = [
+ "nodus-shared",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -597,35 +598,18 @@ version = "0.1.0"
 dependencies = [
  "gloo-net",
  "nodus-client-core",
- "nodus-discovery",
  "nodus-mastodon",
  "nodus-misskey",
  "nodus-persist",
  "nodus-protocol",
  "nodus-runtime",
- "nodus-state",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "nodus-discovery"
-version = "0.1.0"
-dependencies = [
- "gloo-net",
  "nodus-shared",
  "nodus-state",
  "reqwest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "url",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -665,6 +649,7 @@ dependencies = [
  "gloo-net",
  "js-sys",
  "nodus-client-core",
+ "nodus-shared",
  "reqwest",
  "serde",
  "serde_json",
@@ -702,7 +687,6 @@ version = "0.1.0"
 dependencies = [
  "nodus-client-core",
  "nodus-protocol",
- "nodus-shared",
  "serde",
 ]
 

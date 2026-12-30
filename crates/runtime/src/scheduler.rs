@@ -23,14 +23,7 @@ use web_time::Instant;
 /// user does not see a conversation frozen mid-argument.
 pub const TIMELINE_STALE: Duration = Duration::from_secs(5 * 60);
 
-/// How old a successful feed read may be before the feed is refreshed.
-///
-/// Twice the timeline window because the server reuses a recent snapshot rather
-/// than recomputing recommendations; refreshing sooner would spend a request to
-/// receive the snapshot it just served.
-pub const FEED_STALE: Duration = Duration::from_secs(10 * 60);
-
-/// First retry delay after a failed discovery call.
+/// First retry delay after a failed background call.
 pub const RETRY_BASE: Duration = Duration::from_secs(2);
 
 /// Longest retry delay, so an outage converges instead of growing forever.
@@ -76,7 +69,6 @@ impl Scheduler {
         let retry_in = next_attempt_in(RETRY_BASE, RETRY_CAP, budget.failures);
         let ready = attempt_ready(now, budget.last_attempt, retry_in);
         let timeline_stale = is_stale(now, budget.last_timeline_success, TIMELINE_STALE);
-        let feed_stale = is_stale(now, budget.last_feed_success, FEED_STALE);
 
         let reconnect_in = match budget.stream {
             StreamPhase::Connected => None,
@@ -85,7 +77,6 @@ impl Scheduler {
 
         Plan {
             load_timeline: timeline_stale && ready,
-            refresh_feed: feed_stale && ready,
             retry_in,
             reconnect_in,
         }
@@ -102,9 +93,6 @@ pub struct Budget {
     /// When a remote timeline read last succeeded, if ever. `None` means
     /// nothing has loaded yet, which every staleness rule treats as stale.
     pub last_timeline_success: Option<Instant>,
-    /// When a remote feed read last succeeded, if ever. `None` means nothing
-    /// has loaded yet, which every staleness rule treats as stale.
-    pub last_feed_success: Option<Instant>,
     /// When a remote read was last attempted, success or failure. Used to space
     /// attempts out; `None` means no attempt has been made.
     pub last_attempt: Option<Instant>,
@@ -157,7 +145,7 @@ pub enum StreamPhase {
 /// What the caller should do at `now`.
 ///
 /// The flags are "do it now"; the durations are "wake me again in this long".
-/// Both may be present at once (load a page, and retry discovery later), so a
+/// Both may be present at once (load a timeline page, and retry later), so a
 /// caller must not treat the first true field as the whole plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
@@ -165,10 +153,6 @@ pub struct Plan {
     /// than [`TIMELINE_STALE`], and both [`MIN_ATTEMPT_GAP`] and any active
     /// retry backoff have elapsed since the last attempt.
     pub load_timeline: bool,
-    /// Refresh the feed: the last successful read is missing or older than
-    /// [`FEED_STALE`], and both [`MIN_ATTEMPT_GAP`] and any active retry
-    /// backoff have elapsed since the last attempt.
-    pub refresh_feed: bool,
     /// Delay before the next attempt after consecutive failures; `None` when
     /// the last cycle did not fail.
     pub retry_in: Option<Duration>,
@@ -205,7 +189,7 @@ fn attempt_ready(now: Instant, last_attempt: Option<Instant>, retry_in: Option<D
 /// The delay before the next attempt, or `None` when nothing has failed yet.
 ///
 /// `base` and `cap` differ per transport: a dropped stream is reopened sooner
-/// than a failed recommendation call is retried.
+/// than a failed background read is retried.
 fn next_attempt_in(base: Duration, cap: Duration, failures: u32) -> Option<Duration> {
     if failures == 0 {
         None

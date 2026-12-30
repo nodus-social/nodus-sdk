@@ -1,15 +1,14 @@
-//! The SDK state machine: one generic `Sdk<I, D, P, C>` over four ports.
+//! The SDK state machine: one generic `Sdk<I, P, C>` over three ports.
 //!
 //! The web crate does two things and nothing else: render [`AppState`] as
 //! exposed by [`Sdk::state`], and send [`Command`]s to [`Sdk::dispatch`] when the
 //! user acts. Everything that decides *when* to talk to a transport lives here:
-//! the session, timeline and feed transitions, the caching policy around them,
-//! the clock, and the M0 shell wiring.
+//! the session and timeline transitions, the caching policy around them, the
+//! clock, and the M0 shell wiring.
 //!
 //! ```text
-//! Sdk<I, D, P, C>
-//!  I: InstanceApi  — the Mastodon instance surface (nodus-instance)
-//!  D: Discovery    — our recommendation API (nodus-state)
+//! Sdk<I, P, C>
+//!  I: InstanceApi  — the instance surface (nodus-protocol / adapters)
 //!  P: Persistence  — where cached state goes (nodus-persist)
 //!  C: Clock        — time, so tests are deterministic
 //! ```

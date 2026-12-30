@@ -1,8 +1,7 @@
 //! Domain types shared by every Mastodon transport.
 //!
-//! These are the shapes an instance returns, trimmed to what the client renders
-//! and what the recommendation engine consumes. They are deliberately owned by
-//! this crate rather than by the consumer: the SDK, the web client and any native
+//! These are the shapes an instance returns, trimmed to what the client renders.
+//! They are deliberately owned by this crate rather than by the consumer: the SDK, the web client and any native
 //! tooling must agree on them, and a wire change to an instance should be a change
 //! in exactly one place.
 
@@ -26,11 +25,11 @@ pub use admin::{
     AccountDetail, AccountNote, AccountOrigin, AccountStatus, AdminAccount, AdminAccountQuery,
     AdminAlert, AdminCounts, AdminMeasure, AdminMeta, AdminOverview, AnnouncementDraft, AssetKind,
     AssetUpload, AuditEntry, AuditFilter, DomainAllow, DomainBlock, DomainBlockDraft,
-    DomainImportOutcome, DomainSeverity, EmailDomainBlock, FlagState, MeasurePoint,
-    ModerationAction, NewScanner, NodeLog, NodeStatus, Report, ReportDraft, ReportFilter,
-    ReportState, Scan, ScanFlag, ScanRequest, ScanSeverity, Scanner, ScannerAsset, ScannerKind,
-    ScannerRule, ScanningSummary, SeverityCount, Topology, TopologyNode, TriggerOutcome,
-    WarningPreset,
+    DomainImportOutcome, DomainSeverity, EmailDomainBlock, FlagState, Invite, MeasurePoint,
+    ModerationAction, NewScanner, NodeLog, NodeStatus, RegistrationPolicy, Report, ReportDraft,
+    ReportFilter, ReportState, Scan, ScanFlag, ScanRequest, ScanSeverity, Scanner, ScannerAsset,
+    ScannerKind, ScannerRule, ScanningSummary, SeverityCount, Topology, TopologyNode,
+    TriggerOutcome, WarningPreset,
 };
 pub use card::{PreviewCard, PreviewCardKind, PreviewMedia, PreviewStatus};
 pub use discovery::{Suggestion, TrendingLink};

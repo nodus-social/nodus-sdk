@@ -5,9 +5,8 @@ Status: draft · Last revised: 2026-11-06
 The wire contract in `nodus-shared` is versioned independently of the two
 consumers, because they deploy independently: the API can ship a new build on
 Monday and a browser tab can be running last month's bundle. This document states
-what a version number promises, how the three repositories stay consistent, and
-what fails when they do not. The types themselves are described server-side in
-[`recommender/docs/07-api.md`](../../recommender/docs/07-api.md).
+what a version number promises, how the repositories stay consistent, and what
+fails when they do not.
 
 ## Version semantics
 
@@ -46,19 +45,17 @@ versions.
 | server too new for the client (`min_contract` > client's contract) | `426 client_too_old`; the client shows an update screen and keeps timelines working (instance traffic is independent) |
 | SDK changed, consumer not rebuilt | impossible: path dependency, so the consumer either builds the new SDK or does not build |
 
-The mismatch surfaces as `SdkError::ClientTooOld { server, min }`, which
-`is_discovery_only()` classifies as a Feed-tab problem — the timeline plane never
-touches the contract, so the app keeps rendering
-([02-architecture.md](02-architecture.md#errors)).
+A client that sees a newer `min_contract` in `Meta` can surface an update prompt
+while keeping instance traffic rendering, since the timeline plane is independent
+of the server's contract version.
 
 ## Pinning
 
-The three projects are submodules of one superproject:
+The projects are submodules of one superproject:
 
 ```text
 Nodus/            ← superproject: .devcontainer, README, .gitmodules
 ├── sdk/      → nodus-client-sdk       (submodule)
-├── recommender/  → nodus-recommender     (submodule)
 └── web/      → nodus-web       (submodule)
 ```
 
@@ -78,7 +75,7 @@ Nodus/            ← superproject: .devcontainer, README, .gitmodules
   `Cargo.toml`) that can disagree. It also breaks the edit-and-build loop for a
   change that spans the boundary, and it makes offline builds and CI caching
   worse.
-- `Cargo.lock` is committed in `recommender` and `web`.
+- `Cargo.lock` is committed in `web`.
 
 Tags still exist in this repository, because they mark *what* a contract version
 means over time and make bisecting an incident straightforward. They are a label,
@@ -107,7 +104,7 @@ Every SDK PR runs:
    the native probe is behind a non-default feature, so nothing else compiles it;
 3. `cargo check --workspace --target wasm32-unknown-unknown` — the SDK is compiled
    for the browser too, so a wasm-only build failure is a broken contract;
-4. a checkout of `recommender@main` and `web@main` built against the working tree.
+4. a checkout of `web@main` built against the working tree.
 
 The fourth step is the one that matters: it is the only place where "this change
 still compiles for both consumers" is actually proven.
@@ -123,9 +120,6 @@ still compiles for both consumers" is actually proven.
 
 ## What the contract is not
 
-The naming rules that keep the Mastodon mark out of crate and product names, and
-the disclaimer text, live in
-[`recommender/docs/11-trademark.md`](../../recommender/docs/11-trademark.md).
-Questions about *publishing* the contract (crate names, licence, tag target) are
-open questions in the recommender's
-[`README.md`](../../recommender/docs/README.md#open-questions).
+The Mastodon mark is kept out of crate and product names; see the repository
+`README.md` for the disclaimer text. Questions about *publishing* the contract
+(crate names, licence, tag target) stay open until an external consumer appears.

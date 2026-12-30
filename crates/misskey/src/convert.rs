@@ -317,6 +317,7 @@ fn media(value: &Value) -> Option<MediaAttachment> {
             .get("thumbnailUrl")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        remote_url: None,
         description: value
             .get("comment")
             .and_then(Value::as_str)

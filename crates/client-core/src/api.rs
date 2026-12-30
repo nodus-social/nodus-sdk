@@ -13,6 +13,8 @@
 use core::fmt::Debug;
 use core::future::Future;
 
+use nodus_shared::Meta;
+
 use crate::model::{
     Account, Announcement, Context, Conversation, Draft, FeaturedTag, Filter, List, LocalId,
     MarkerTimeline, Markers, Notification, Page, PageParams, Preferences, Relationship,
@@ -27,6 +29,15 @@ use crate::model::{
 pub trait InstanceApi {
     /// Transport error type.
     type Error: Debug;
+
+    /// The server's `/api/v1/meta` handshake, when the server publishes one.
+    ///
+    /// Nodus servers answer this document; plain Mastodon and Misskey servers do
+    /// not, so the default is `None` and the SDK falls back to the protocol
+    /// baseline for the adapter in use.
+    fn meta(&self) -> impl Future<Output = Result<Option<Meta>, Self::Error>> {
+        core::future::ready(Ok(None))
+    }
 
     /// The signed-in account, used to validate a token and to render the profile.
     fn verify_credentials(&self) -> impl Future<Output = Result<Account, Self::Error>>;

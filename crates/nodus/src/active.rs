@@ -131,10 +131,10 @@ mod tests {
 
     #[test]
     fn from_slice_collects_exactly_the_named_features() {
-        let set = ActiveFeatures::from_slice(&[Feature::Batch, Feature::Events]);
+        let set = ActiveFeatures::from_slice(&[Feature::Batch, Feature::Favourites]);
         assert_eq!(set.len(), 2);
         assert!(set.contains(Feature::Batch));
-        assert!(set.contains(Feature::Events));
+        assert!(set.contains(Feature::Favourites));
         assert!(!set.contains(Feature::Polls));
     }
 

@@ -3,35 +3,29 @@
 Status: draft · Last revised: 2026-11-07
 
 The state machine and the ports it runs on. The crate split is below; the
-boundary rules are in [01-scope.md](01-scope.md), and the wire types the
-`Discovery` port carries are in [03-contract.md](03-contract.md).
+boundary rules are in [01-scope.md](01-scope.md), and the wire contract is in
+[03-contract.md](03-contract.md).
 
 ## Crate layout
 
-Nine crates, one concern each. `nodus-client-sdk` is a facade: it owns no types and no
-logic, only re-exports, so `use nodus_sdk::{…}` is still the way a consumer
-reaches everything.
-
 | Crate | Owns | Depends on |
 | --- | --- | --- |
-| `nodus-shared` | wire types both planes agree on (`AccountFeed`, `EventBatch`, `Meta`, contract versions) | — |
-| `nodus-client-core` | canonical domain model (`Status`, `Account`, `Page`, `LocalId`, …), traits (`InstanceApi`, `SyncApi`, `Streaming`), profile query models, and compact DOD projections (`StatusIndexEntry`, `AccountIndexEntry`) | `serde`, `url`, `thiserror` |
-| `nodus-protocol` | canonical Nodus client & extensions: `/api/v1/meta` capabilities, `batch`, `sync_root`, `sync_diff` (native + `wasm32`), typed events, and **one** REST/WS/SSE implementation (`NodusInstance<T>`) over `Transport` (`HttpInstance` / `NodusHttpInstance` with `native`, `BrowserInstance` / `NodusBrowserInstance` with `wasm`). Default features are empty. | `client-core`, `serde`, `url`, `thiserror`, optional `reqwest` / `gloo-net`+`web-sys` |
+| `nodus-shared` | `Meta`, contract versions, and the shared API error envelope | — |
+| `nodus-client-core` | canonical domain model (`Status`, `Account`, `Page`, `LocalId`, …), traits (`InstanceApi`, `SyncApi`, `Streaming`), action traits, profile query models, and compact DOD projections (`StatusIndexEntry`, `AccountIndexEntry`) | `shared`, `serde`, `serde_json`, `thiserror`, `url` |
+| `nodus-protocol` | canonical Nodus client & extensions: `/api/v1/meta` capabilities, `batch`, `sync_root`, `sync_diff` (native + `wasm32`), typed events, and **one** REST/WS/SSE implementation (`NodusInstance<T>`) over `Transport` (`HttpInstance` / `NodusHttpInstance` with `native`, `BrowserInstance` / `NodusBrowserInstance` with `wasm`). Default features are empty. | `client-core`, `shared`, `serde`, `serde_json`, `url`, `thiserror`, optional `reqwest` / `gloo-net`+`web-sys` |
 | `nodus-mastodon` | thin Mastodon compatibility adapter (`MastodonInstance<T>`) over `nodus-protocol`, sanitizing Nodus-only params and falling back to local DOD filter/sort | `client-core`, `nodus-protocol` |
 | `nodus-misskey` | thin Misskey compatibility adapter (`MisskeyInstance<T>`) reusing `nodus-protocol::rest` (`Token`, retry/body constants, `Transport`) | `client-core`, `nodus-protocol` |
-| `nodus-discovery` | our recommendation API transport, implementing `Discovery` | `state`, `shared` |
 | `nodus-persist` | cache port (`Persistence`, `CacheKey`, `PersistenceError`), `MemoryPersistence`, and schema-versioned TTL-aware `VersionedPersistence<P>` | `state`, `serde` |
-| `nodus-state` | observable state tree (`AppState`, `Handle` with `batch`/`set_if_changed`/per-key subs, `VectorDiff`), `LinkedChunk`/`GapToken`, `CacheLimits`/`LruIndex`, `PaginationState`, `SendQueueState`, `SyncIndicator`, `Command`, and the `Discovery` port | `shared`, `client-core`, `nodus-protocol`, `serde` |
-| `nodus-runtime` | the state machine `Sdk<I, D, P, C>`, `WeakSdk`, `SyncService`/`Driver`/`Scheduler` (`OnlineState`, `jittered_backoff`), `Clock`, offline `SendQueue` runtime, M0 shell (`Unavailable*`), `SdkError` | `state`, `client-core`, `persist`, `discovery`, `shared` |
-| `nodus-client-sdk` | Nodus-first facade (`default = ["mastodon", "misskey"]`), `AnyInstance::for_protocol`, and re-exports | `runtime`, `state`, `persist`, `nodus-protocol`, `discovery`, optional `mastodon`/`misskey` |
+| `nodus-state` | observable state tree (`AppState`, `Handle` with `batch`/`set_if_changed`/per-key subs, `VectorDiff`), `LinkedChunk`/`GapToken`, `CacheLimits`/`LruIndex`, `PaginationState`, `SendQueueState`, `SyncIndicator`, `Command` | `client-core`, `nodus-protocol`, `serde` |
+| `nodus-runtime` | the state machine `Sdk<I, P, C>`, `WeakSdk`, `SyncService`/`Driver`/`Scheduler` (`OnlineState`, `jittered_backoff`), `Clock`, offline `SendQueue` runtime, M0 shell (`Unavailable*`), `SdkError` | `state`, `client-core`, `persist`, `nodus-protocol` |
+| `nodus-client-sdk` | Nodus-first facade (`default = ["mastodon", "misskey"]`), `AnyInstance::for_protocol`, and re-exports | `runtime`, `state`, `persist`, `nodus-protocol`, `shared`, optional `mastodon`/`misskey` |
 
 The arrows point one way:
 
 ```text
-nodus-client-sdk (facade) ──▶ nodus-runtime ──▶ nodus-state ──▶ nodus-shared
+nodus-client-sdk (facade) ──▶ nodus-runtime ──▶ nodus-state
         │                    ├──▶ nodus-persist ──▶ nodus-state
-        │                    └──▶ nodus-client-core (traits + DOD projections)
-        ├──▶ nodus-discovery ──▶ nodus-state, nodus-shared
+        │                    └──▶ nodus-client-core ◀── nodus-protocol ◀── nodus-shared
         ├──▶ nodus-protocol (canonical Nodus REST/WS/SSE + extensions)
         ├──▶ nodus-mastodon ──▶ nodus-protocol (thin compat adapter)
         └──▶ nodus-misskey  ──▶ nodus-protocol (thin compat adapter)
@@ -39,35 +33,16 @@ nodus-client-sdk (facade) ──▶ nodus-runtime ──▶ nodus-state ──�
 
 `persist` → `state` (not the other way) because `CacheKey::Timeline` names a
 `Timeline`: the cache key vocabulary has to see the state vocabulary, while state
-never sees the cache. `discovery` → `state` for the same reason — it implements
-the `Discovery` trait, which `state` owns.
-
-### Why these boundaries
-
-Protocol, state, transport and facade are four different reasons to change, so
-they are four crates. `instance-model` + `instance-api` are the *protocol*: what
-an instance is and what can be asked of it. `state` is *state*: the tree a view
-observes and the commands that change it, with no I/O and no async. `runtime` is
-the *state machine*: it sequences protocol calls and state transitions, which is
-why it depends on the traits and never on a transport. `instance-rest` and
-`discovery` are *transports*: they own HTTP, timeouts, retries and error mapping
-for one plane each. `sdk` is the *facade*: one stable import path for consumers,
-zero logic.
+never sees the cache.
 
 The rule that makes the split hold: **a crate that reads or owns state never talks
 to the network.** `state` and `persist` have no HTTP dependency, so a `wasm32`
-surface and a native build share exactly the same state code. Consequently the
-only `#[cfg(feature = "wasm")]` / `#[cfg(target_arch = "wasm32")]` lives in
-`instance-rest` and `discovery` — the crates that actually choose a transport. A
-`cfg` anywhere else would mean a transport concern leaked, and the fix is to move
-the concern out rather than gate it.
+surface and a native build share exactly the same state code. The
+`#[cfg(feature = "wasm")]` / `#[cfg(target_arch = "wasm32")]` switches live in
+`nodus-protocol` (and the thin adapters) — the crates that actually choose a
+transport.
 
-`discovery` depends on `state` (it implements the `Discovery` trait, which
-`state` owns) and `sdk` depends on `discovery` only to re-export it. The trait
-deliberately lives in `state`, not in the facade: owning it in `nodus-client-sdk` would
-make `discovery` depend on `sdk` while `sdk` depends on `discovery` — a cycle.
-
-## Two planes, one state machine
+## One state machine, one instance plane
 
 ```text
                     ┌──────────────────────────────┐
@@ -75,44 +50,39 @@ make `discovery` depend on `sdk` while `sdk` depends on `discovery` — a cycle.
                     └──────────────────────────────┘         │
                               ▲                              │ subscribe
         async methods ────────┘                              ▼
-   sign_in / load_timeline / load_feed / …            views render state
-        │                │
-        │                └── Discovery  ──▶ our API         (discovery plane)
-        └────────────────── InstanceApi ──▶ the user's instance (data plane)
+   sign_in / load_timeline / …                          views render state
+        │
+        └────────────────── InstanceApi ──▶ the user's instance
                                     ▲
                               Streaming
 ```
 
-Two ports for two planes on purpose: the instance is the user's data plane
-(failures break timelines) and `Discovery` is our discovery plane (failures only
-weaken the Feed tab). Keeping them separate is why `SdkError::Instance` and
-`SdkError::Discovery` are distinct and why `SdkError::is_discovery_only()` can
-exist.
+`InstanceApi` is the single data-plane port. Capability negotiation goes through
+`InstanceApi::meta()`, which returns the server's `/api/v1/meta` document when it
+publishes one and `None` on plain Mastodon/Misskey servers (the SDK then applies
+that protocol's baseline).
 
-## The four ports
+## The three ports
 
-`Sdk` is generic over four ports, so the same logic runs in the browser, in native
+`Sdk` is generic over three ports, so the same logic runs in the browser, in native
 tests, and in tooling:
 
 ```rust
-pub struct Sdk<I, D, P, C> {
+pub struct Sdk<I, P, C> {
     instance: I,
-    discovery: D,
     persistence: P,
     clock: C,
     state: AppState,
 }
 
-//  I: InstanceApi — the Mastodon instance surface
-//  D: Discovery   — our recommendation API
+//  I: InstanceApi — the instance surface
 //  P: Persistence — cache (memory, IndexedDB, …)
 //  C: Clock       — time, so tests are deterministic
 ```
 
 | Port | Methods | wasm implementation | native implementation |
 | --- | --- | --- | --- |
-| `InstanceApi` | `verify_credentials`, `timeline`, `tag_timeline`, `status`, `status_context`, `notifications`, `account`, `account_statuses`, `relationship`, `follow`, `unfollow`, `post_status`, `delete_status` | `gloo-net` (M1) | `reqwest` (M1, sync worker) |
-| `Discovery` | `meta`, `feed`, `refresh`, `send_events`, `set_sync` | `gloo-net` (M1) | `reqwest` (M1) |
+| `InstanceApi` | reads, writes, and `meta` | `gloo-net` (M1) | `reqwest` (M1, sync worker) |
 | `Persistence` | `load`, `store`, `remove`, `clear` over bytes | IndexedDB (M1) | memory / filesystem (tests) |
 | `Clock` | `now_unix_millis` | system clock | `FixedClock` in tests |
 
@@ -121,9 +91,9 @@ Details that constrain implementations:
 - The trait methods return `impl Future` rather than being `async fn`, so the
   returned future stays nameable and the browser and native transports satisfy the
   same declaration without `async-trait` boxing.
-- `InstanceApi::Error` and `Discovery::Error` are the transport's own error types;
-  the SDK maps them into `SdkError` at its boundary, so an implementation never
-  translates into an enum it does not own.
+- `InstanceApi::Error` is the transport's own error type; the SDK maps it into
+  `SdkError::Instance` at its boundary, so an implementation never translates into
+  an enum it does not own.
 - `Streaming` is a separate trait in `nodus-client-core` with one method,
   `subscribe(kind)`. Streaming is optional — the sync worker polls, the browser
   streams, tests do neither — so it is not a method on `InstanceApi`. The
@@ -132,13 +102,12 @@ Details that constrain implementations:
   cached type and adapters do not know `serde`. Keys are coarse (`CacheKey`:
   `Timeline { host, account_id, which, tag }`, `Statuses { host, account_id }`,
   `Notifications { host, account_id }`, `Accounts { host }`, `Emoji { host }`,
-  `Drafts { host, account_id }`, `DiscoveryMeta`), so an adapter can evict a
-  whole class without scanning. Account-private slots name their account, so two
-  accounts on the same host cannot warm-start from each other's cache.
-- The M0 shell wires every port to a stand-in: `shell_sdk()` returns
-  `Sdk<UnavailableBackend, UnavailableBackend, MemoryPersistence, SystemClock>`,
-  and `Unavailable` fails every call with `no transport wired yet (M0 shell)` so a
-  view that depends on network data fails loudly instead of rendering nothing.
+  `Drafts { host, account_id }`, `SendQueue { host, account_id }`), so an adapter
+  can evict a whole class without scanning.
+- The M0 shell wires the ports to stand-ins: `shell_sdk()` returns
+  `Sdk<UnavailableBackend, MemoryPersistence, SystemClock>`, and `Unavailable`
+  fails every call with `no transport wired yet (M0 shell)` so a view that depends
+  on network data fails loudly instead of rendering nothing.
 
 ## `Command` is the only mutation path
 
@@ -147,31 +116,22 @@ enum is the complete vocabulary:
 
 | Variant | Effect |
 | --- | --- |
-| `FeedLoaded(AccountFeed)` | replaces feed items, cursor, `generated_at`, degradation flags; clears dismissals |
-| `DismissItem { item_id }` | hides one item until the next refresh (idempotent) |
-| `ClearFeed` | resets the feed to `Default` |
 | `StreamChanged(StreamState)` | sets the streaming socket state |
+| `CapabilitiesLoaded(Capabilities)` | records the `/api/v1/meta` answer |
 | `SignedIn(Session)` | stores the session; when `(host, account_id)` changes, bumps the session epoch and clears session-scoped state |
-| `SignedOut` | bumps the session epoch and clears session, capabilities, sync, stream, feed, posts, timelines, statuses, pages and accounts (one notification each field) |
+| `SignedOut` | bumps the session epoch and clears session, capabilities, stream, timelines, statuses, pages and accounts (one notification each field) |
 | `TimelineLoaded { which, tag, page, append }` | inserts/replaces or appends one page keyed by `(which, tag)` |
 | `TimelineHeadMerged { which, tag, page }` | merges a fresh head page without wiping scrolled history, recording a `GapToken` if disjoint |
 | `TimelineGapFilled { which, tag, gap_id, status_ids, next_cursor }` | fills a previously recorded gap and stitches adjacent chunks |
 | `TimelineLivePrepended { which, tag, status_id }` | prepends a live status id to a held timeline, skipping duplicates |
+| `PageLoaded { kind, items, cursor, append, fetched_at }` | replaces or extends a non-timeline page |
 | `PaginationChanged { kind, state }` | updates `PaginationState` (`Idle`, `LoadingFirstPage`, `LoadingMore`, `HitEnd`, `Error`) |
 | `SendQueueUpdated(SendQueueState)` | replaces the persistent offline send queue and optimistic local echoes |
 
-The async methods each perform one I/O step and then dispatch the matching
-command, so the enum describes every reachable state change even though it is not
-itself doing the I/O: `sign_in` → `SignedIn`, `sign_out` → `SignedOut` then
-`persistence.clear()`, `load_timeline` → `TimelineLoaded`, `load_feed` →
-`FeedLoaded`, `restore_home_timeline` → `TimelineLoaded` (cache misses and decode
-failures are swallowed; the network request that follows refills it).
-`report_events` reports outward and changes no state; `set_sync` records the
-settings the server reports once it has accepted the request. Every async loader
-captures the session epoch before awaiting and discards its completion if the
-account changed meanwhile; `ensure_page` also re-checks the held page's cursor
-after awaiting, so a continuation fetched against a replaced cursor cannot clobber
-a refreshed page.
+Every async loader captures the session epoch before awaiting and discards its
+completion if the account changed meanwhile; `ensure_page` also re-checks the held
+page's cursor after awaiting, so a continuation fetched against a replaced cursor
+cannot clobber a refreshed page.
 
 ## The state tree
 
@@ -181,10 +141,7 @@ State is a tree of `Handle<T>` — `Rc<RefCell<T>>` plus a subscriber list:
 AppState
 ├── capabilities: Handle<Capabilities>
 ├── session:      Handle<Option<Session>>                       // host, account id, acct, scopes — never the token
-├── sync:         Handle<Option<SyncConsent>>
 ├── stream:       Handle<StreamState>                           // Disconnected | Connecting | Connected | Reconnecting{attempt} | Stopped
-├── feed:         Handle<FeedState>                             // items, next_cursor, generated_at, degraded, dismissed
-├── posts:        Handle<PostFeedState>
 ├── timelines:    Handle<HashMap<TimelineKey, TimelinePage>>    // status ids, max_id, LinkedChunk gaps
 ├── pages:        Handle<HashMap<PageKind, PageEntry>>
 ├── paginators:   Handle<HashMap<PageKind, PaginationState>>
@@ -209,47 +166,27 @@ AppState
   callbacks (stream sinks, timers), while `SyncService` + `Driver` + `SyncIndicator`
   coordinate offline pauses, jittered exponential backoff, auth-expiry halts, and
   show/hide indicator hysteresis.
-- `FeedState::visible()` is the render path: `items` minus `dismissed`. Ordering is
-  the server's; the client only filters.
-- `Degraded` (`ColdStart`, `StaleSimilarity`, `NoServerSync`) is parsed from the
-  wire flag by `Degraded::from_wire`, and unknown flags are dropped rather than
-  failing the feed.
 - `Session` deliberately has no token field: the token lives in the client's
   secret storage and is handed to the transport on demand.
 
-`Handle` is a single observed value with `subscribe` → `Subscription` (dropping the
-subscription unregisters the callback), `get`, `with`, `set` and `update`.
-`notify` collects callbacks before running them, so a handler may subscribe or
-unsubscribe itself. It is `Rc<RefCell<_>>`, not a thread-safe cell: the client runs
-on one thread, and native tests drive the same code on one thread.
-
-Because each field is its own handle, a view observes one field without
-re-rendering on unrelated changes. The web crate adapts a handle to a Leptos
-signal in `web/crates/web/src/state/bridge.rs` — that bridge is the only place
-Leptos and the SDK meet.
-
 ## Errors
 
-`SdkError<I, D>` is generic over the two transport error types:
+`SdkError<I>` carries the instance transport error unchanged:
 
 | Variant | Meaning |
 | --- | --- |
 | `Instance(I)` | the instance rejected or failed the request |
-| `Discovery(D)` | our API rejected or failed the request |
 | `Persistence(PersistenceError)` | the cache failed (`Unavailable`, `Corrupt`, `Serde`) |
 | `NotSignedIn` | the operation needs a session and there is none |
-| `ClientTooOld { server, min }` | the server's `min_contract` is newer than this build |
 
-`is_discovery_only()` is true for `Discovery` and `ClientTooOld`: those are the
-failures where the layout keeps rendering and only the Feed tab degrades. The
-version rules behind `ClientTooOld` are in [03-contract.md](03-contract.md).
+The contract version rules are in [03-contract.md](03-contract.md).
 
 ## Why this compiles for both targets
 
 Nothing in `nodus-state`, `nodus-persist` or `nodus-runtime` depends on `reqwest`,
 `web-sys`, `gloo-net` or a runtime. The wasm build injects HTTP (`BrowserInstance`)
 and IndexedDB; the native test build injects scripted doubles; the state machine
-and its transitions are identical in both. Only `nodus-client-core` and
-`nodus-discovery` carry a `cfg(feature = "wasm")` / `cfg(target_arch = "wasm32")`
-switch. That is the property the `wasm32` CI check protects — see
+and its transitions are identical in both. Only `nodus-protocol` and the thin
+adapters carry a `cfg(feature = "wasm")` / `cfg(target_arch = "wasm32")` switch.
+That is the property the `wasm32` CI check protects — see
 [03-contract.md](03-contract.md#compatibility-ci).

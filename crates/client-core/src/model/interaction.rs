@@ -103,6 +103,9 @@ pub struct Media {
     /// A smaller copy, for grids.
     #[serde(default)]
     pub preview_url: Option<String>,
+    /// Instance-qualified URL for a remote attachment, when the server supplies one.
+    #[serde(default)]
+    pub remote_url: Option<String>,
     /// Alt text, written by the author.
     #[serde(default)]
     pub description: Option<String>,
@@ -138,6 +141,8 @@ struct MediaWire {
     url: Option<String>,
     #[serde(default)]
     preview_url: Option<String>,
+    #[serde(default)]
+    remote_url: Option<String>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
@@ -204,6 +209,7 @@ impl From<MediaWire> for Media {
             kind: wire.kind,
             url: wire.url,
             preview_url: wire.preview_url,
+            remote_url: wire.remote_url,
             description: wire.description,
             blurhash: wire.blurhash,
             meta_width,
@@ -611,6 +617,28 @@ mod media_meta_tests {
         let decoded: Media = serde_json::from_value(negative).expect("decode negative/null");
         assert_eq!(decoded.meta_width, None);
         assert_eq!(decoded.meta_height, None);
+    }
+
+    #[test]
+    fn media_preserves_remote_url_from_attachment_json() {
+        let json = serde_json::json!({
+            "id": "m6",
+            "type": "image",
+            "url": "https://local.example/media/m6.png",
+            "remote_url": "https://remote.example/media/m6.png"
+        });
+        let decoded: Media = serde_json::from_value(json).expect("decode remote_url");
+        assert_eq!(
+            decoded.remote_url.as_deref(),
+            Some("https://remote.example/media/m6.png")
+        );
+
+        let absent: Media = serde_json::from_value(serde_json::json!({
+            "id": "m7",
+            "type": "image"
+        }))
+        .expect("decode absent remote_url");
+        assert_eq!(absent.remote_url, None);
     }
 
     #[test]

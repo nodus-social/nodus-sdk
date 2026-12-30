@@ -14,8 +14,8 @@
 //!
 //! Follow, unfollow and delete already exist on
 //! [`InstanceApi`](crate::api::InstanceApi) — they predate this split because the
-//! recommender's sync worker needs them — so they are deliberately absent here. Two
-//! traits declaring one method would make every call site ambiguous.
+//! sync worker needs them — so they are deliberately absent here. Two traits
+//! declaring one method would make every call site ambiguous.
 
 use core::fmt::Debug;
 use core::future::Future;
@@ -27,11 +27,12 @@ use crate::model::{
     DomainAllow, DomainBlock, DomainBlockDraft, DomainImportOutcome, DomainSeverity, Draft,
     EmailDomainBlock, FeaturedTag, Filter, FilterDraft, FilterV1, FilterV1Draft, FlagState,
     GroupChannel, GroupChannelMessage, GroupDraft, GroupDto, GroupMember, GroupPatch, GroupRole,
-    HistoryEntry, InstanceInfo, Language, List, LocalId, MarkerTimeline, MarkerUpdate, Markers,
-    MediaAttachment, ModerationAction, NewScanner, NodeLog, Page, PageParams, Poll, Preferences,
-    PreferencesPatch, Relationship, Report, ReportDraft, ReportFilter, ReportState, Rule, Scan,
-    ScanFlag, ScanRequest, ScanSeverity, Scanner, ScannerAsset, ScannerRule, ScheduledStatus,
-    SearchResults, Status, Suggestion, Tag, Topology, TrendingLink, TriggerOutcome, WarningPreset,
+    HistoryEntry, InstanceInfo, Invite, Language, List, LocalId, MarkerTimeline, MarkerUpdate,
+    Markers, MediaAttachment, ModerationAction, NewScanner, NodeLog, Page, PageParams, Poll,
+    Preferences, PreferencesPatch, RegistrationPolicy, Relationship, Report, ReportDraft,
+    ReportFilter, ReportState, Rule, Scan, ScanFlag, ScanRequest, ScanSeverity, Scanner,
+    ScannerAsset, ScannerRule, ScheduledStatus, SearchResults, Status, Suggestion, Tag, Topology,
+    TrendingLink, TriggerOutcome, WarningPreset,
 };
 
 /// Things done to a status.
@@ -903,12 +904,11 @@ pub trait SessionActions {
     fn revoke_all_sessions(&self) -> impl Future<Output = Result<(), Self::Error>>;
 }
 
-/// The approval queue: who may join this instance.
+/// The approval queue, invites and registration policy: who may join this instance.
 ///
-/// Invites are deliberately absent. Mastodon serves them only to its own web UI —
-/// `GET /api/v1/invites` answers 404 on every version we checked (4.3.8, mastodon.social,
-/// fosstodon.org, chaos.social) — so a client cannot hand them out, and a method that
-/// always failed would be worse than none. The screen links to the instance's own page.
+/// Nodus serves invites and the registration policy under `/api/v1/admin/*`.
+/// Plain Mastodon has no client API for either, so an adapter without that
+/// surface answers [`Error::Unsupported`](crate::Error::Unsupported).
 pub trait RegistrationActions {
     type Error: Debug;
 
@@ -919,6 +919,30 @@ pub trait RegistrationActions {
     ) -> impl Future<Output = Result<Vec<AdminAccount>, Self::Error>>;
     fn approve_account(&self, id: &str) -> impl Future<Output = Result<AdminAccount, Self::Error>>;
     fn reject_account(&self, id: &str) -> impl Future<Output = Result<AdminAccount, Self::Error>>;
+
+    /// Every invite on this instance.
+    fn invites(&self) -> impl Future<Output = Result<Vec<Invite>, Self::Error>>;
+
+    /// Creates an invite limited to `max_uses` uses, optionally expiring after
+    /// `expires_in_hours`, with a moderator `note`.
+    fn create_invite(
+        &self,
+        max_uses: i32,
+        expires_in_hours: Option<i64>,
+        note: &str,
+    ) -> impl Future<Output = Result<Invite, Self::Error>>;
+
+    /// Revokes one invite by id.
+    fn revoke_invite(&self, id: &str) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// The instance's registration policy.
+    fn registration_policy(&self) -> impl Future<Output = Result<RegistrationPolicy, Self::Error>>;
+
+    /// Saves the registration policy and returns the stored answer.
+    fn save_registration_policy(
+        &self,
+        policy: &RegistrationPolicy,
+    ) -> impl Future<Output = Result<RegistrationPolicy, Self::Error>>;
 }
 
 /// What a server says about itself.
@@ -949,8 +973,8 @@ pub trait InstanceMeta {
 
     /// Posts this instance is promoting, in the instance's order.
     ///
-    /// The ranking is the instance's, not this client's: a reader who wanted our own idea
-    /// of interesting would be reading the recommender tab instead.
+    /// The ranking is the instance's, not this client's: the client preserves the
+    /// instance's order instead of recomputing it.
     fn trending_statuses(
         &self,
         limit: usize,

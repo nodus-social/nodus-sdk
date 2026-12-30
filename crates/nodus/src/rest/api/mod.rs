@@ -33,6 +33,11 @@ use crate::{Error, Result};
 impl<T: Transport> InstanceApi for RestInstance<T> {
     type Error = Error;
 
+    async fn meta(&self) -> Result<Option<nodus_shared::Meta>> {
+        let url = self.url("/api/v1/meta")?;
+        self.fetch(self.get(url)).await.map(Some)
+    }
+
     async fn credential_account(&self) -> Result<crate::model::CredentialAccount> {
         let url = self.url("/api/v1/accounts/verify_credentials")?;
         self.fetch(self.get(url)).await

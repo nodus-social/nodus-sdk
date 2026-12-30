@@ -1216,6 +1216,49 @@ fn rank(level: &str) -> u8 {
     }
 }
 
+/// An invitation to join the instance.
+///
+/// Every field defaults so a newer or older server response still decodes; an
+/// invite's `url` is the shareable registration link carrying `code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub max_uses: i32,
+    #[serde(default)]
+    pub uses: i32,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// The instance's registration policy.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the wire document carries independent policy flags"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RegistrationPolicy {
+    pub registrations_open: bool,
+    pub approval_required: bool,
+    pub require_email_confirmation: bool,
+    pub invites_enabled: bool,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

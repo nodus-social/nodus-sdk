@@ -43,9 +43,6 @@ fn every_name_in_the_vocabulary_parses() {
     // `two_factor` and `exports` are named ahead of a backend route group, which is
     // why the baseline records them without a Nodus answer.
     let published = [
-        "feed_accounts",
-        "events",
-        "sync_token",
         "admin",
         "moderation",
         "scanners",
@@ -132,9 +129,6 @@ fn the_vocabulary_is_exactly_the_named_list() {
         .map(|feature| feature.as_str())
         .collect();
     let mut backend = vec![
-        "feed_accounts",
-        "events",
-        "sync_token",
         "admin",
         "moderation",
         "scanners",

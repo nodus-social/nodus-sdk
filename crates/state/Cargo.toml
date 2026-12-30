@@ -11,7 +11,6 @@ repository.workspace = true
 [dependencies]
 nodus-client-core = { workspace = true }
 nodus-protocol = { workspace = true }
-nodus-shared = { workspace = true }
 serde = { workspace = true }
 
 [lints]

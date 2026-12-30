@@ -142,7 +142,10 @@ mod tests {
 
     #[test]
     fn validates_schema_version_ttl_and_corrupt_entries() {
-        let key = CacheKey::DiscoveryMeta;
+        let key = CacheKey::Drafts {
+            host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
+        };
         TEST_NOW.store(1_000, Ordering::SeqCst);
 
         let raw = MemoryPersistence::new();

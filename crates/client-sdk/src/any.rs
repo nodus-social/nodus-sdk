@@ -1,6 +1,6 @@
 //! Single Nodus-first polymorphic transport wrapping Nodus, Mastodon, and Misskey instances.
 //!
-//! Inspired by `matrix-rust-sdk`: callers construct one `Sdk<AnyInstance<T>, D, P, C>`
+//! Inspired by `matrix-rust-sdk`: callers construct one `Sdk<AnyInstance<T>, P, C>`
 //! instead of keeping separate side-bridges per server dialect. [`AnyInstance::Nodus`]
 //! is always available; [`AnyInstance::Mastodon`] and [`AnyInstance::Misskey`] are
 //! enabled by default and can be disabled via `default-features = false`.
@@ -132,6 +132,10 @@ macro_rules! delegate_rest_or_misskey_err {
 
 impl<T: Transport> InstanceApi for AnyInstance<T> {
     type Error = Error;
+
+    async fn meta(&self) -> Result<Option<nodus_shared::Meta>> {
+        delegate_instance_api!(self, meta)
+    }
 
     async fn verify_credentials(&self) -> Result<Account> {
         delegate_instance_api!(self, verify_credentials)

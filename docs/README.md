@@ -3,46 +3,46 @@
 Status: **draft** — written before implementation, expected to change as the
 first vertical slice teaches us things. Each document carries its own status line.
 
-`sdk` is a repository, not a service. It is both the **contract** between the
-recommender and the client and the **source of truth for client state**: the wire
-types both sides speak, the instance surface transports implement, and the state
-machine the web client renders. Three crates, and nothing else:
+`sdk` is a repository, not a service. It is both the **wire contract** between the
+Nodus server and the client and the **source of truth for client state**: the
+`/api/v1/meta` handshake, the instance surface transports implement, and the state
+machine the web client renders.
 
 | Crate | Purpose |
 | --- | --- |
-| `nodus-shared` | our wire DTOs (`AccountFeed`, `EventBatch`, `Meta`, error envelope), `CONTRACT_VERSION`. No I/O, no async, compiles for `wasm32` and `x86_64`. |
-| `nodus-client-core` | Mastodon domain model (`Status`, `Account`, `Notification`, `Page`, …) and `InstanceApi`, the instance surface transports implement. |
-| `nodus-client-sdk` | the client state machine: `AppState`, `Command`, `Sdk<I, D, P, C>` and its four ports. No framework dependency. |
+| `nodus-shared` | the shared wire contract (`Meta`, the error envelope, `CONTRACT_VERSION`). No I/O, no async, compiles for `wasm32` and `x86_64`. |
+| `nodus-client-core` | protocol-neutral client model (`Status`, `Account`, `Notification`, `Page`, …), `InstanceApi`, and the action traits. |
+| `nodus-protocol` | canonical Nodus REST/WS/SSE transport (`NodusInstance<T>`), capability negotiation, batch, state sync, and client-sync WS types. |
+| `nodus-state` | observable state tree (`AppState`, `Handle`), `Command`, timelines, pagination, send queue, and sync indicator. |
+| `nodus-runtime` | the client state machine `Sdk<I, P, C>`, `WeakSdk`, `SyncService`/`Driver`/`Scheduler`, the M0 shell and offline `SendQueue` runtime. |
+| `nodus-client-sdk` | Nodus-first facade, `AnyInstance::for_protocol`, and re-exports. |
+| `nodus-mastodon` / `nodus-misskey` | thin compatibility adapters built on `nodus-protocol`. |
+| `nodus-persist` | cache port (`Persistence`, `CacheKey`), memory and schema-versioned wrappers. |
 
 ## Documents
 
 | Doc | Contents |
 | --- | --- |
 | [01-scope.md](01-scope.md) | What belongs in each crate, what does not, the five invariants |
-| [02-architecture.md](02-architecture.md) | The three crates, the four ports, `Sdk<I, D, P, C>`, `Command`, the state tree |
+| [02-architecture.md](02-architecture.md) | The crates, the three ports, `Sdk<I, P, C>`, `Command`, the state tree |
 | [03-contract.md](03-contract.md) | Contract versioning, coexistence, pinning via submodules, compatibility CI, failure modes |
 | [04-roadmap.md](04-roadmap.md) | The SDK-facing slice of the milestones, and what is deferred |
-| [05-ports.md](05-ports.md) | The four ports, what a wrong implementation can and cannot break, and how to add one |
+| [05-ports.md](05-ports.md) | The ports, what a wrong implementation can and cannot break, and how to add one |
+| [06-crates.md](06-crates.md) | Crate layout and feature gates |
 
 ## Where the rest of the design lives
 
-The three projects are submodules of one superproject, so they always sit at these
-relative paths:
-
 ```text
 Nodus/            ← superproject: .devcontainer, .gitmodules, README
-├── sdk/          nodus-shared, -instance, -sdk · docs/ ← you are here
-├── recommender/      core, store, ingest, api
+├── sdk/          nodus-client-sdk · docs/ ← you are here
 └── web/          the Leptos client
 ```
 
-- Server-side design — schema, ingestion, similarity, ranking, the HTTP API we
-  serve: [`recommender/docs/`](../../recommender/docs/README.md).
 - UI design — rendering, routes, sanitisation, quality budget, the parity
   matrix: [`web/docs/`](../../web/docs/README.md).
 
-This repository is the seam between them: the wire format in
-[03-contract.md](03-contract.md) is what the recommender serves and the client
+This repository is the seam between the server and the client: the wire format in
+[03-contract.md](03-contract.md) is what the server serves and the client
 consumes, and the state model in [02-architecture.md](02-architecture.md) is what
 the client renders.
 
