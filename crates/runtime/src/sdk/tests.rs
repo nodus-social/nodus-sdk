@@ -111,17 +111,40 @@ fn status(id: &str) -> Status {
     .expect("a status the model accepts")
 }
 
+/// A status whose author has `avatar`, for cache freshness checks.
+fn status_with_avatar(id: &str, account_id: &str, avatar: &str) -> Status {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "created_at": "2026-11-07T00:00:00.000Z",
+        "content": "<p>hello</p>",
+        "visibility": "public",
+        "account": {
+            "id": account_id,
+            "acct": format!("{account_id}@remote.test"),
+            "display_name": "Someone",
+            "avatar": avatar
+        }
+    }))
+    .expect("a status the model accepts")
+}
+
 impl Pages {
-    fn of(pages: Vec<Vec<&str>>) -> Self {
+    fn of_statuses(pages: Vec<Vec<Status>>) -> Self {
         Self {
             calls: core::cell::Cell::new(0),
-            scripted: pages
-                .into_iter()
-                .map(|ids| ids.into_iter().map(status).collect())
-                .collect(),
+            scripted: pages,
             timeline_gates: std::cell::RefCell::new(std::collections::VecDeque::new()),
             meta_gates: std::cell::RefCell::new(std::collections::VecDeque::new()),
         }
+    }
+
+    fn of(pages: Vec<Vec<&str>>) -> Self {
+        Self::of_statuses(
+            pages
+                .into_iter()
+                .map(|ids| ids.into_iter().map(status).collect())
+                .collect(),
+        )
     }
 }
 
@@ -1540,6 +1563,106 @@ fn restore_home_timeline_restores_statuses_so_reload_within_ttl_is_not_blank() {
     assert!(
         ensured.is_none(),
         "restored timeline with statuses within TTL should not refetch",
+    );
+}
+
+#[test]
+fn restore_home_timeline_keeps_a_fresh_adopted_home_page_and_its_avatars() {
+    use nodus_state::Timeline;
+
+    let cache = SharedCache(std::rc::Rc::new(MemoryPersistence::new()));
+
+    let first_sdk = Sdk::new(
+        Pages::of_statuses(vec![vec![
+            status_with_avatar("1", "account-1", "/media/default-avatar.png"),
+            status_with_avatar("cached-only", "account-cached", "/media/default-avatar.png"),
+        ]]),
+        cache.clone(),
+        FixedClock::at(1_000),
+    );
+    first_sdk.adopt_session(signed_in_session());
+    block_on(first_sdk.load_timeline(TimelineRequest::Home, None, 20)).expect("initial load");
+    block_on(first_sdk.cache_home_timeline("remote.test")).expect("cache home timeline");
+
+    let fresh = status_with_avatar("1", "account-1", "https://remote.test/media/avatar-1.png");
+    let second_sdk = Sdk::new(Pages::of(Vec::new()), cache, FixedClock::at(5_000));
+    second_sdk.adopt_session(signed_in_session());
+    second_sdk.adopt_page(Timeline::Home, None, vec![fresh], None);
+
+    block_on(second_sdk.restore_home_timeline("remote.test"));
+
+    let (restored, cursor) = second_sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        restored
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1"],
+        "the adopted home page stays on screen after restore"
+    );
+    assert_eq!(
+        cursor, None,
+        "the cached page cursor must not replace the adopted page"
+    );
+    assert_eq!(
+        second_sdk
+            .read_account("account-1")
+            .map(|account| account.avatar),
+        Some("https://remote.test/media/avatar-1.png".to_owned()),
+        "stale cached statuses must not overwrite the fresher avatar"
+    );
+    assert!(
+        second_sdk.read_status("cached-only").is_none(),
+        "stale cached statuses are not merged into a fresh home page"
+    );
+}
+
+#[test]
+fn restore_home_timeline_merges_cached_statuses_without_replacing_a_fresher_avatar() {
+    let cache = SharedCache(std::rc::Rc::new(MemoryPersistence::new()));
+
+    let first_sdk = Sdk::new(
+        Pages::of_statuses(vec![vec![status_with_avatar(
+            "1",
+            "account-1",
+            "/media/default-avatar.png",
+        )]]),
+        cache.clone(),
+        FixedClock::at(1_000),
+    );
+    first_sdk.adopt_session(signed_in_session());
+    block_on(first_sdk.load_timeline(TimelineRequest::Home, None, 20)).expect("initial load");
+    block_on(first_sdk.cache_home_timeline("remote.test")).expect("cache home timeline");
+
+    let second_sdk = Sdk::new(Pages::of(Vec::new()), cache, FixedClock::at(5_000));
+    second_sdk.adopt_session(signed_in_session());
+    let fresh_account = Account {
+        id: "account-1".to_owned(),
+        acct: "account-1@remote.test".to_owned(),
+        avatar: "https://remote.test/media/avatar-1.png".to_owned(),
+        ..status_with_avatar("1", "account-1", "/media/default-avatar.png").account
+    };
+    second_sdk.dispatch(Command::AccountsUpserted {
+        accounts: vec![fresh_account],
+    });
+
+    block_on(second_sdk.restore_home_timeline("remote.test"));
+
+    let (restored, _) = second_sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        restored
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1"],
+        "a cold home timeline still restores from cache"
+    );
+    assert_eq!(
+        second_sdk
+            .read_account("account-1")
+            .map(|account| account.avatar),
+        Some("https://remote.test/media/avatar-1.png".to_owned()),
+        "merging cached statuses must keep the fresher held account avatar"
     );
 }
 

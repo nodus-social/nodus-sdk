@@ -1360,53 +1360,112 @@ where
             .with(|session| session.as_ref().map(|session| session.account_id.clone()))
     }
 
+    /// Whether the home timeline this client holds outranks `cached_fetched_at`.
+    ///
+    /// A held, non-empty timeline is the one on screen (or the SSR paint just adopted),
+    /// so a cache from an earlier session must not replace it. An empty page still
+    /// competes by timestamp, so a newer empty fetch is not rolled back to older posts.
+    fn home_timeline_blocks_restore(&self, cached_fetched_at: Option<i64>) -> bool {
+        self.state.timelines.with(|timelines| {
+            timelines
+                .get(&(Timeline::Home, None))
+                .is_some_and(|current| {
+                    if !current.status_ids.is_empty() {
+                        return true;
+                    }
+                    match (current.fetched_at, cached_fetched_at) {
+                        (Some(current_at), Some(cached_at)) => current_at >= cached_at,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    }
+                })
+        })
+    }
+
     /// Warm-starts the signed-in account's home timeline from the cache.
     ///
     /// Does nothing while signed out: cached home timelines are account-private,
     /// so there is no owner to restore them for. Failures are swallowed: a cold
     /// cache is not an error, and the network request that follows will fill it.
+    ///
+    /// A home timeline already held (such as the SSR island adopted before this runs)
+    /// is never replaced by an older cached copy, and cached entities only fill gaps:
+    /// statuses or authors already held are left as they are, so a stale avatar cannot
+    /// overwrite a fresher one.
     pub async fn restore_home_timeline(&self, host: &str) {
+        let held_home = self.state.timelines.with(|timelines| {
+            timelines
+                .get(&(Timeline::Home, None))
+                .is_some_and(|page| !page.status_ids.is_empty())
+        });
+        if held_home {
+            return;
+        }
         let Some(account_id) = self.session_account_id() else {
             return;
         };
         let epoch = self.session_epoch.get();
-        let statuses_key = CacheKey::Statuses {
+        let timeline_key = CacheKey::Timeline {
             host: host.to_owned(),
             account_id: account_id.clone(),
+            which: Timeline::Home,
+            tag: None,
+        };
+        let cached_page = match self.persistence.load(&timeline_key).await {
+            Ok(Some(bytes)) => serde_json::from_slice::<TimelinePage>(&bytes).ok(),
+            _ => None,
+        };
+        if self.session_epoch.get() != epoch {
+            return;
+        }
+        let cached_at = cached_page.as_ref().and_then(|page| page.fetched_at);
+        if self.home_timeline_blocks_restore(cached_at) {
+            return;
+        }
+
+        let statuses_key = CacheKey::Statuses {
+            host: host.to_owned(),
+            account_id,
         };
         if let Ok(Some(bytes)) = self.persistence.load(&statuses_key).await {
             if self.session_epoch.get() != epoch {
                 return;
             }
+            if self.home_timeline_blocks_restore(cached_at) {
+                return;
+            }
             if let Ok(statuses) = serde_json::from_slice::<Vec<Status>>(&bytes) {
-                self.upsert_entities(statuses, Vec::new());
+                // Merge only statuses the store lacks, through the command that inserts
+                // missing authors with `or_insert`: a restored cache must not replace a
+                // fresher account avatar already held for the same id.
+                let missing: Vec<Status> = self.state.statuses.with(|held| {
+                    statuses
+                        .into_iter()
+                        .filter(|status| !held.contains_key(&status.id))
+                        .collect()
+                });
+                if !missing.is_empty() {
+                    self.dispatch(Command::StatusesUpserted { statuses: missing });
+                }
             }
         }
         if self.session_epoch.get() != epoch {
             return;
         }
-
-        let timeline_key = CacheKey::Timeline {
-            host: host.to_owned(),
-            account_id,
+        let Some(page) = cached_page else {
+            return;
+        };
+        if self.home_timeline_blocks_restore(cached_at) {
+            return;
+        }
+        self.dispatch(Command::TimelineLoaded {
             which: Timeline::Home,
             tag: None,
-        };
-        if let Ok(Some(bytes)) = self.persistence.load(&timeline_key).await {
-            if self.session_epoch.get() != epoch {
-                return;
-            }
-            if let Ok(page) = serde_json::from_slice::<TimelinePage>(&bytes) {
-                self.dispatch(Command::TimelineLoaded {
-                    which: Timeline::Home,
-                    tag: None,
-                    page,
-                    // A restored page replaces whatever is held: it is the newest
-                    // state the last session saw, not an older page of it.
-                    append: false,
-                });
-            }
-        }
+            page,
+            // The held page was absent or older, so the cached page is the newest
+            // state available for this account.
+            append: false,
+        });
     }
 
     /// Persists the signed-in account's home timeline, so the next boot renders
