@@ -667,6 +667,7 @@ mod tests {
                 status: 200,
                 retry_after_s: None,
                 link: None,
+                backfill_pending: false,
                 body: b"[]".to_vec(),
             }))
         }

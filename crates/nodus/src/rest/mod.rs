@@ -336,20 +336,33 @@ impl<T: Transport> NodusInstance<T> {
         let base = request.url.clone();
         let response = self.transport.send(request).await?;
         let items: Vec<R> = decode(&response)?;
-        let next = response.link.as_deref().map_or_else(
-            || {
-                let full = params
-                    .limit
-                    .is_none_or(|limit| items.len() >= usize::from(limit));
-                if full {
-                    items.last().map(|item| item.id().to_owned())
-                } else {
-                    None
-                }
+        let pending = response.backfill_pending;
+        let full = params
+            .limit
+            .is_none_or(|limit| items.len() >= usize::from(limit));
+        let fallback = if pending {
+            // A pending page without a next link is not the end: keep the cursor that
+            // asked for it (or the last item of a full page) so the client can resume.
+            params.max_id.clone().or_else(|| {
+                full.then(|| items.last().map(|item| item.id().to_owned()))
+                    .flatten()
+            })
+        } else if full {
+            items.last().map(|item| item.id().to_owned())
+        } else {
+            None
+        };
+        let next = match response.link.as_deref() {
+            Some(link) => match next_max_id_from_link(link, &base) {
+                Some(next) => Some(next),
+                None if pending => fallback,
+                None => None,
             },
-            |link| next_max_id_from_link(link, &base),
-        );
-        Ok(Page::new(items).with_next(next))
+            None => fallback,
+        };
+        Ok(Page::new(items)
+            .with_next(next)
+            .with_backfill_pending(pending))
     }
 }
 
@@ -660,6 +673,7 @@ mod tests {
             status: 200,
             retry_after_s: None,
             link: link.map(str::to_owned),
+            backfill_pending: false,
             body: body.as_bytes().to_vec(),
         });
         let client = RestInstance::with_transport(&instance, "token", transport);
@@ -669,6 +683,33 @@ mod tests {
                 .expect("valid page url"),
         );
         block_on(client.fetch_page(request, params)).expect("page decodes")
+    }
+
+    #[test]
+    fn pending_backfill_page_keeps_its_cursor_and_pending_flag() {
+        let instance = Instance::parse("https://nodus.example").expect("valid instance");
+        let transport = FixedResponse::new(HttpResponse {
+            status: 200,
+            retry_after_s: None,
+            link: None,
+            backfill_pending: true,
+            body: SHORT_ACCOUNT_PAGE.as_bytes().to_vec(),
+        });
+        let client = RestInstance::with_transport(&instance, "token", transport);
+        let params = PageParams::after("cursor-1", 20);
+        let request = client.get(
+            client
+                .page_url("/api/v1/accounts/1/statuses", &params)
+                .expect("valid page url"),
+        );
+        let page: Page<Account> =
+            block_on(client.fetch_page(request, &params)).expect("page decodes");
+        assert!(page.backfill_pending);
+        assert_eq!(
+            page.next_max_id.as_deref(),
+            Some("cursor-1"),
+            "a pending empty page retains the cursor that asked for it instead of ending"
+        );
     }
 
     #[test]

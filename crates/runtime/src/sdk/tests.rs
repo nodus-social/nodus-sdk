@@ -2259,6 +2259,59 @@ fn paginator_transitions_and_deduplicates_in_flight_requests() {
     }
 }
 
+#[test]
+fn pending_backfill_page_does_not_hit_end_and_keeps_its_cursor() {
+    use nodus_state::PaginationState;
+    use nodus_state::page::PageKind;
+
+    let mut instance = RichInstance::default();
+    let first: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let second: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(first.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(second.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    // First page settles with a continuation cursor.
+    let mut initial = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 10, 0));
+    poll_pending(initial.as_mut());
+    *first.borrow_mut() = Some(Ok(
+        Page::new(vec![note("n1")]).with_next(Some("cursor-1".to_owned()))
+    ));
+    assert!(poll_ready(initial.as_mut()).expect("first page resolves"));
+    assert_eq!(
+        sdk.page(&PageKind::Notifications)
+            .and_then(|entry| entry.cursor),
+        Some("cursor-1".to_owned())
+    );
+
+    // The continuation answers pending with no next link: not HitEnd, cursor retained.
+    let mut more =
+        core::pin::pin!(sdk.ensure_page(PageKind::Notifications, Some("cursor-1"), 10, 0));
+    poll_pending(more.as_mut());
+    *second.borrow_mut() = Some(Ok(Page::new(Vec::new())
+        .with_next(None)
+        .with_backfill_pending(true)));
+    assert!(poll_ready(more.as_mut()).expect("pending continuation resolves"));
+    assert_ne!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::HitEnd,
+        "pending backfill must not permanently end pagination"
+    );
+    assert_eq!(
+        sdk.page(&PageKind::Notifications)
+            .and_then(|entry| entry.cursor),
+        Some("cursor-1".to_owned()),
+        "the resume cursor survives a pending empty continuation"
+    );
+}
+
 fn rich_status(id: &str, account_id: &str, avatar: &str, content: &str) -> Status {
     serde_json::from_value(serde_json::json!({
         "id": id,

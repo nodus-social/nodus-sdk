@@ -76,6 +76,7 @@ impl Transport for MockTransport {
                 status: 200,
                 retry_after_s: None,
                 link: None,
+                backfill_pending: false,
                 body: b"{}".to_vec(),
             });
         core::future::ready(Ok(response))
@@ -102,6 +103,7 @@ fn ok_json(json: &str) -> HttpResponse {
         status: 200,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body: json.as_bytes().to_vec(),
     }
 }
@@ -111,6 +113,7 @@ fn ok_empty(status: u16) -> HttpResponse {
         status,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body: Vec::new(),
     }
 }
@@ -222,18 +225,21 @@ fn unit_endpoints_map_non_2xx_statuses_to_errors() {
             status: 401,
             retry_after_s: None,
             link: None,
+            backfill_pending: false,
             body: Vec::new(),
         },
         HttpResponse {
             status: 429,
             retry_after_s: Some(60),
             link: None,
+            backfill_pending: false,
             body: Vec::new(),
         },
         HttpResponse {
             status: 422,
             retry_after_s: None,
             link: None,
+            backfill_pending: false,
             body: br#"{"error":"invalid"}"#.to_vec(),
         },
     ]);
@@ -1091,6 +1097,7 @@ fn parity_endpoints_map_a_rejected_write_to_the_server_message() {
         status: 422,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body: br#"{"error":"invalid"}"#.to_vec(),
     };
     let (instance, _) = instance_with(vec![
@@ -1189,6 +1196,7 @@ fn update_preferences_maps_a_refused_key_to_a_typed_error() {
         status: 422,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body,
     }]);
     let patch = PreferencesPatch {
@@ -1212,6 +1220,7 @@ fn update_preferences_maps_a_refused_value_to_key_and_allowed_values() {
         status: 422,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body,
     }]);
     let patch = PreferencesPatch {
@@ -1322,6 +1331,7 @@ fn move_refusals_arrive_as_printable_migration_errors() {
             status: 422,
             retry_after_s: None,
             link: None,
+            backfill_pending: false,
             body: body.into_bytes(),
         }]);
 

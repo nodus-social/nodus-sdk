@@ -1024,6 +1024,8 @@ pub struct Page<T> {
     pub items: Vec<T>,
     /// Cursor for older items — the smallest id in the page, if any.
     pub next_max_id: Option<String>,
+    /// Whether the server reported `X-Nodus-Backfill: pending` for this page.
+    pub backfill_pending: bool,
 }
 
 impl<T> Page<T> {
@@ -1033,6 +1035,7 @@ impl<T> Page<T> {
         Self {
             items,
             next_max_id: None,
+            backfill_pending: false,
         }
     }
 
@@ -1043,12 +1046,20 @@ impl<T> Page<T> {
         self
     }
 
-    /// Maps the items, keeping the cursor.
+    /// Records whether the origin said remote backfill is still pending.
+    #[must_use]
+    pub fn with_backfill_pending(mut self, pending: bool) -> Self {
+        self.backfill_pending = pending;
+        self
+    }
+
+    /// Maps the items, keeping the cursor and pending flag.
     #[must_use]
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Page<U> {
         Page {
             items: self.items.into_iter().map(f).collect(),
             next_max_id: self.next_max_id,
+            backfill_pending: self.backfill_pending,
         }
     }
 }

@@ -92,6 +92,8 @@ pub struct Sdk<I, P, C> {
     account_stamps: RefCell<HashMap<String, i64>>,
     in_flight_pages: RefCell<HashSet<(PageKind, Option<String>)>>,
     in_flight_timelines: RefCell<HashSet<(TimelineKey, Option<String>)>>,
+    /// Page kinds whose last server answer said remote backfill is still pending.
+    backfill_pending_pages: RefCell<HashSet<PageKind>>,
     pub(crate) send_seq: Cell<u64>,
     pub(crate) flushing_send_queue: Cell<bool>,
 }
@@ -145,6 +147,7 @@ impl<I, P, C> Sdk<I, P, C> {
             account_stamps: RefCell::new(HashMap::new()),
             in_flight_pages: RefCell::new(HashSet::new()),
             in_flight_timelines: RefCell::new(HashSet::new()),
+            backfill_pending_pages: RefCell::new(HashSet::new()),
             send_seq: Cell::new(0),
             flushing_send_queue: Cell::new(false),
         }
@@ -1780,6 +1783,9 @@ where
         }
         let cursor = self.page(&kind).and_then(|entry| entry.cursor);
         if cursor.is_none() && self.page(&kind).is_some() {
+            if self.backfill_pending_pages.borrow().contains(&kind) {
+                return Ok(false);
+            }
             self.dispatch(Command::PaginationChanged {
                 kind,
                 state: PaginationState::HitEnd,
@@ -1838,8 +1844,9 @@ where
             None => PageParams::first(limit),
         };
         let epoch = self.session_epoch.get();
-        let (items, next) = match self.fetch_page_items(&kind, params).await {
-            Ok(pair) => pair,
+        let previous_cursor = self.page(&kind).and_then(|entry| entry.cursor);
+        let (items, next, backfill_pending) = match self.fetch_page_items(&kind, params).await {
+            Ok(answer) => answer,
             Err(error) => {
                 if self.session_epoch.get() == epoch {
                     self.dispatch(Command::PaginationChanged {
@@ -1860,7 +1867,21 @@ where
         if cursor.is_some() && !continued {
             return Ok(false);
         }
-        let next_state = if next.is_some() {
+        // Pending backfill is not the end: preserve the asking/held cursor and leave the
+        // paginator retryable instead of permanently HitEnd.
+        let next = if backfill_pending && next.is_none() {
+            cursor.map(ToOwned::to_owned).or(previous_cursor)
+        } else {
+            next
+        };
+        if backfill_pending {
+            self.backfill_pending_pages
+                .borrow_mut()
+                .insert(kind.clone());
+        } else {
+            self.backfill_pending_pages.borrow_mut().remove(&kind);
+        }
+        let next_state = if next.is_some() || backfill_pending {
             PaginationState::Idle
         } else {
             PaginationState::HitEnd
@@ -1939,7 +1960,7 @@ where
         &self,
         kind: &PageKind,
         params: PageParams,
-    ) -> Result<(PageItems, Option<String>), SdkError<<I as InstanceApi>::Error>> {
+    ) -> Result<(PageItems, Option<String>, bool), SdkError<<I as InstanceApi>::Error>> {
         let answer = match kind {
             PageKind::Notifications => {
                 let page = self
@@ -1947,25 +1968,41 @@ where
                     .notifications(params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Notifications(page.items), page.next_max_id)
+                (
+                    PageItems::Notifications(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Conversations => {
                 let page = InstanceApi::conversations(&self.instance, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Conversations(page.items), page.next_max_id)
+                (
+                    PageItems::Conversations(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Favourites => {
                 let page = InstanceApi::favourites(&self.instance, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Statuses(page.items), page.next_max_id)
+                (
+                    PageItems::Statuses(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Bookmarks => {
                 let page = InstanceApi::bookmarks(&self.instance, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Statuses(page.items), page.next_max_id)
+                (
+                    PageItems::Statuses(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Followers(id) => {
                 let page = self
@@ -1973,7 +2010,11 @@ where
                     .followers(&nodus_client_core::LocalId(id.clone()), params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Accounts(page.items), page.next_max_id)
+                (
+                    PageItems::Accounts(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Following(id) => {
                 let page = self
@@ -1981,7 +2022,11 @@ where
                     .following(&nodus_client_core::LocalId(id.clone()), params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Accounts(page.items), page.next_max_id)
+                (
+                    PageItems::Accounts(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::AccountStatuses(id, query) => {
                 let page = self
@@ -1989,7 +2034,11 @@ where
                     .account_statuses_query(&LocalId(id.clone()), query, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Statuses(page.items), page.next_max_id)
+                (
+                    PageItems::Statuses(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::FollowersFiltered(id, query) => {
                 let page = self
@@ -1997,7 +2046,11 @@ where
                     .followers_query(&LocalId(id.clone()), query, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Accounts(page.items), page.next_max_id)
+                (
+                    PageItems::Accounts(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::FollowingFiltered(id, query) => {
                 let page = self
@@ -2005,19 +2058,31 @@ where
                     .following_query(&LocalId(id.clone()), query, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Accounts(page.items), page.next_max_id)
+                (
+                    PageItems::Accounts(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Mutes => {
                 let page = InstanceApi::mutes(&self.instance, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Accounts(page.items), page.next_max_id)
+                (
+                    PageItems::Accounts(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Blocks => {
                 let page = InstanceApi::blocks(&self.instance, params)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Accounts(page.items), page.next_max_id)
+                (
+                    PageItems::Accounts(page.items),
+                    page.next_max_id,
+                    page.backfill_pending,
+                )
             }
             PageKind::Scheduled => {
                 let items = self
@@ -2025,19 +2090,25 @@ where
                     .scheduled()
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Scheduled(items), None)
+                (PageItems::Scheduled(items), None, false)
             }
             PageKind::Search(query) => {
                 let resolve = search::search_needs_resolve(query);
                 let results = InstanceApi::search(&self.instance, query, resolve)
                     .await
                     .map_err(SdkError::Instance)?;
-                (PageItems::Search(Box::new(results)), None)
+                (PageItems::Search(Box::new(results)), None, false)
             }
-            PageKind::Directory(local) => self.directory_page(*local, params).await?,
-            PageKind::Filters | PageKind::FeaturedTags => self.settings_items(kind).await?,
+            PageKind::Directory(local) => {
+                let (items, next) = self.directory_page(*local, params).await?;
+                (items, next, false)
+            }
+            PageKind::Filters | PageKind::FeaturedTags => {
+                let (items, next) = self.settings_items(kind).await?;
+                (items, next, false)
+            }
             PageKind::PublicAccountStatuses { .. } | PageKind::PublicFollowList { .. } => {
-                (PageItems::Empty, None)
+                (PageItems::Empty, None, false)
             }
         };
         Ok(answer)

@@ -55,6 +55,7 @@ impl Transport for MockTransport {
                 status: 200,
                 retry_after_s: None,
                 link: None,
+                backfill_pending: false,
                 body: b"{}".to_vec(),
             });
         core::future::ready(Ok(response))
@@ -81,6 +82,7 @@ fn ok_json(json: &Value) -> HttpResponse {
         status: 200,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body: json.to_string().into_bytes(),
     }
 }
@@ -90,6 +92,7 @@ fn no_content() -> HttpResponse {
         status: 204,
         retry_after_s: None,
         link: None,
+        backfill_pending: false,
         body: Vec::new(),
     }
 }

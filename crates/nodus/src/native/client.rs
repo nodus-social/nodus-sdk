@@ -100,6 +100,11 @@ impl Transport for ReqwestTransport {
             .filter_map(|value| value.to_str().ok())
             .collect();
         let link = (!link_values.is_empty()).then(|| link_values.join(", "));
+        let backfill_pending = response
+            .headers()
+            .get("x-nodus-backfill")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("pending"));
         let body = response
             .bytes()
             .await
@@ -109,6 +114,7 @@ impl Transport for ReqwestTransport {
             status,
             retry_after_s,
             link,
+            backfill_pending,
             body,
         })
     }

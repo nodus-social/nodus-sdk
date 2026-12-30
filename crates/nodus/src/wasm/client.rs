@@ -119,6 +119,10 @@ impl Transport for GlooTransport {
             .get("retry-after")
             .and_then(|value| value.parse::<u32>().ok());
         let link = response.headers().get("link");
+        let backfill_pending = response
+            .headers()
+            .get("x-nodus-backfill")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("pending"));
         let body = response
             .binary()
             .await
@@ -127,6 +131,7 @@ impl Transport for GlooTransport {
             status,
             retry_after_s,
             link,
+            backfill_pending,
             body,
         })
     }

@@ -61,6 +61,8 @@ pub struct HttpResponse {
     pub retry_after_s: Option<u32>,
     /// `Link`, when the server sent one.
     pub link: Option<String>,
+    /// Whether the server said remote backfill for this list is still pending.
+    pub backfill_pending: bool,
     /// Body bytes.
     pub body: Vec<u8>,
 }
