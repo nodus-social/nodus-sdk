@@ -141,6 +141,14 @@ pub enum Command {
         account_id: String,
     },
 
+    /// The viewer unblocked an account, so later statuses from it are accepted again.
+    ///
+    /// Previously removed statuses stay absent until a page or stream brings them back.
+    AccountStatusesRestored {
+        /// Account whose status suppression should be lifted.
+        account_id: String,
+    },
+
     /// A page's [`PaginationState`] changed.
     PaginationChanged {
         /// Page key whose pagination state updated.

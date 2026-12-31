@@ -94,6 +94,8 @@ pub struct Sdk<I, P, C> {
     in_flight_timelines: RefCell<HashSet<(TimelineKey, Option<String>)>>,
     /// Page kinds whose last server answer said remote backfill is still pending.
     backfill_pending_pages: RefCell<HashSet<PageKind>>,
+    /// Accounts blocked in this session; incoming statuses referencing them stay out.
+    blocked_accounts: RefCell<HashSet<String>>,
     pub(crate) send_seq: Cell<u64>,
     pub(crate) flushing_send_queue: Cell<bool>,
 }
@@ -148,6 +150,7 @@ impl<I, P, C> Sdk<I, P, C> {
             in_flight_pages: RefCell::new(HashSet::new()),
             in_flight_timelines: RefCell::new(HashSet::new()),
             backfill_pending_pages: RefCell::new(HashSet::new()),
+            blocked_accounts: RefCell::new(HashSet::new()),
             send_seq: Cell::new(0),
             flushing_send_queue: Cell::new(false),
         }
@@ -284,6 +287,7 @@ where
         fetched_at: i64,
         append: bool,
     ) -> TimelinePage {
+        let statuses = self.filter_blocked_statuses(statuses);
         let page = TimelinePage {
             status_ids: statuses.iter().map(|status| status.id.clone()).collect(),
             max_id: cursor,
@@ -349,6 +353,7 @@ where
         freshness: Freshness,
         source_at: Option<i64>,
     ) {
+        let statuses = self.filter_blocked_statuses(statuses);
         if statuses.is_empty() {
             return;
         }
@@ -386,6 +391,39 @@ where
             }
             self.evict_caches();
         });
+    }
+
+    /// Drops statuses authored by or embedding an account blocked this session.
+    fn filter_blocked_statuses(&self, statuses: Vec<Status>) -> Vec<Status> {
+        if self.blocked_accounts.borrow().is_empty() {
+            return statuses;
+        }
+        let blocked = self.blocked_accounts.borrow();
+        statuses
+            .into_iter()
+            .filter(|status| !status_references_blocked(status, &blocked, 0))
+            .collect()
+    }
+
+    /// Whether `status` belongs to or embeds an account blocked this session.
+    fn status_is_blocked(&self, status: &Status) -> bool {
+        let blocked = self.blocked_accounts.borrow();
+        !blocked.is_empty() && status_references_blocked(status, &blocked, 0)
+    }
+
+    /// Removes blocked-account status references from a page before it is stored.
+    fn filter_blocked_page_items(&self, items: PageItems) -> PageItems {
+        if self.blocked_accounts.borrow().is_empty() {
+            return items;
+        }
+        let blocked = self.blocked_accounts.borrow();
+        let mut entry = PageEntry {
+            items,
+            cursor: None,
+            fetched_at: None,
+        };
+        entry.remove_statuses_where(|status| status_references_blocked(status, &blocked, 0));
+        entry.items
     }
 
     fn merge_timeline_head_inner(
@@ -553,6 +591,24 @@ where
     /// Kept out of `dispatch` only because that match is already at clippy's line
     /// limit; the rule is unchanged — dispatch is the single mutation path.
     fn merge_conversations(&self, items: Vec<Conversation>) {
+        let items = if self.blocked_accounts.borrow().is_empty() {
+            items
+        } else {
+            let blocked = self.blocked_accounts.borrow();
+            items
+                .into_iter()
+                .map(|mut item| {
+                    if item
+                        .last_status
+                        .as_ref()
+                        .is_some_and(|status| status_references_blocked(status, &blocked, 0))
+                    {
+                        item.last_status = None;
+                    }
+                    item
+                })
+                .collect()
+        };
         self.state.pages.update(|pages| {
             if let Some(entry) = pages.get_mut(&PageKind::Conversations) {
                 if let PageItems::Conversations(held) = &mut entry.items {
@@ -572,6 +628,19 @@ where
     /// The batch is walked back to front so the first item listed stays at the front
     /// of the page; an id already held is replaced in place rather than duplicated.
     fn merge_notifications(&self, items: Vec<Notification>) {
+        let items = if self.blocked_accounts.borrow().is_empty() {
+            items
+        } else {
+            let blocked = self.blocked_accounts.borrow();
+            items
+                .into_iter()
+                .filter(|item| {
+                    item.status
+                        .as_ref()
+                        .is_none_or(|status| !status_references_blocked(status, &blocked, 0))
+                })
+                .collect()
+        };
         self.state.pages.update(|pages| {
             if let Some(entry) = pages.get_mut(&PageKind::Notifications) {
                 if let PageItems::Notifications(held) = &mut entry.items {
@@ -751,6 +820,7 @@ where
         self.account_lru.borrow_mut().clear();
         self.status_stamps.borrow_mut().clear();
         self.account_stamps.borrow_mut().clear();
+        self.blocked_accounts.borrow_mut().clear();
         self.in_flight_pages.borrow_mut().clear();
         self.in_flight_timelines.borrow_mut().clear();
         self.flushing_send_queue.set(false);
@@ -822,6 +892,7 @@ where
                 append,
                 fetched_at,
             } => {
+                let items = self.filter_blocked_page_items(items);
                 let held_at = self
                     .state
                     .pages
@@ -897,7 +968,13 @@ where
             }
             Command::StatusRemoved(id) => self.remove_status(&id),
             Command::AccountStatusesRemoved { account_id } => {
+                self.blocked_accounts
+                    .borrow_mut()
+                    .insert(account_id.clone());
                 self.remove_account_statuses(&account_id);
+            }
+            Command::AccountStatusesRestored { account_id } => {
+                self.blocked_accounts.borrow_mut().remove(&account_id);
             }
             Command::PaginationChanged { kind, state } => {
                 self.state.paginators.update(|map| {
@@ -1020,6 +1097,25 @@ fn push_status_accounts_bounded(status: &Status, accounts: &mut Vec<Account>, de
 /// Whether `status` is `id` or a boost wrapper around `id`.
 fn references_status(status: &Status, id: &str) -> bool {
     status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
+}
+
+/// Whether `status` is authored by or embeds an account blocked this session.
+fn status_references_blocked(status: &Status, blocked: &HashSet<String>, depth: u8) -> bool {
+    if blocked.contains(&status.account.id) {
+        return true;
+    }
+    if depth >= MAX_ACCOUNT_STATUS_DEPTH {
+        return false;
+    }
+    let next = depth + 1;
+    status
+        .reblog
+        .as_deref()
+        .is_some_and(|inner| status_references_blocked(inner, blocked, next))
+        || status
+            .quote
+            .as_deref()
+            .is_some_and(|inner| status_references_blocked(inner, blocked, next))
 }
 
 /// Whether `status` belongs to a blocked account or to a chain that embeds one.
@@ -1314,6 +1410,9 @@ where
         match event {
             StreamEvent::Update(status) | StreamEvent::StatusUpdate(status) => {
                 let status_val = (**status).clone();
+                if self.status_is_blocked(&status_val) {
+                    return false;
+                }
                 let is_update = matches!(event, StreamEvent::Update(_));
                 let fetched_at = self.clock.now_unix_millis();
                 self.state.batch(|| {
@@ -1354,6 +1453,13 @@ where
                 known
             }
             StreamEvent::Notification(note) => {
+                if note
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| self.status_is_blocked(status))
+                {
+                    return false;
+                }
                 let statuses = note.status.iter().cloned().collect();
                 let fetched_at = self.clock.now_unix_millis();
                 self.state.batch(|| {

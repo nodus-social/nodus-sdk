@@ -878,6 +878,131 @@ fn blocking_an_account_rewrites_the_persisted_home_cache_without_its_boost() {
     assert!(second_sdk.read_status("blocked-post").is_none());
 }
 
+/// Late page/stream upserts cannot bring a blocked account's posts or wrappers back until unblocked.
+#[test]
+fn blocked_account_suppresses_late_upserts_and_stream_updates_until_restored() {
+    use nodus_client_core::StreamEvent;
+    use nodus_state::Timeline;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = sdk_with();
+    let blocked_post = status_by("blocked-post", "blocked");
+    let blocked_own_boost = boosted_status("blocked-boost-own", "blocked", "friend-orig", "friend");
+    let boost_wrapper = boosted_status(
+        "boost-of-blocked",
+        "friend",
+        "blocked-boost-target",
+        "blocked",
+    );
+    let quote_wrapper = quoted_status(
+        "quote-of-blocked",
+        "friend",
+        "blocked-quote-target",
+        "blocked",
+    );
+    let keep = status_by("keep", "friend");
+
+    sdk.dispatch(Command::AccountStatusesRemoved {
+        account_id: "blocked".to_owned(),
+    });
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![
+            blocked_post.clone(),
+            blocked_own_boost.clone(),
+            boost_wrapper.clone(),
+            quote_wrapper.clone(),
+            keep.clone(),
+        ],
+    });
+
+    for dropped in [
+        "blocked-post",
+        "blocked-boost-own",
+        "boost-of-blocked",
+        "quote-of-blocked",
+    ] {
+        assert!(
+            sdk.read_status(dropped).is_none(),
+            "{dropped} must not reappear from an upsert"
+        );
+    }
+    assert!(sdk.read_status("keep").is_some());
+
+    assert!(!sdk.apply(&StreamEvent::Update(Box::new(blocked_post.clone()))));
+    assert!(!sdk.apply(&StreamEvent::Update(Box::new(boost_wrapper.clone()))));
+    assert!(sdk.apply(&StreamEvent::Update(Box::new(keep.clone()))));
+    assert!(sdk.read_status("blocked-post").is_none());
+    assert!(sdk.read_status("boost-of-blocked").is_none());
+
+    let mut blocked_note = note("blocked-note");
+    blocked_note.status = Some(blocked_post.clone());
+    assert!(!sdk.apply(&StreamEvent::Notification(Box::new(blocked_note))));
+
+    sdk.adopt_page(
+        Timeline::Home,
+        None,
+        vec![blocked_post.clone(), boost_wrapper.clone(), keep.clone()],
+        None,
+    );
+    let (home, _) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        home.iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep"],
+        "late pages drop blocked statuses and wrappers"
+    );
+    sdk.adopt_items(
+        PageKind::Bookmarks,
+        PageItems::Statuses(vec![blocked_post.clone(), keep.clone()]),
+        None,
+    );
+    let bookmarks = sdk.page(&PageKind::Bookmarks).expect("bookmarks page");
+    if let PageItems::Statuses(items) = bookmarks.items {
+        assert_eq!(
+            items
+                .iter()
+                .map(|status| status.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep"],
+            "late status pages drop blocked entries"
+        );
+    } else {
+        panic!("expected bookmarks statuses");
+    }
+
+    sdk.dispatch(Command::AccountStatusesRestored {
+        account_id: "blocked".to_owned(),
+    });
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![blocked_post, boost_wrapper],
+    });
+    assert!(sdk.read_status("blocked-post").is_some());
+    assert!(sdk.read_status("boost-of-blocked").is_some());
+}
+
+#[test]
+fn blocked_account_suppression_clears_on_sign_out() {
+    let sdk = sdk_with();
+    let blocked_post = status_by("blocked-post", "blocked");
+    sdk.dispatch(Command::AccountStatusesRemoved {
+        account_id: "blocked".to_owned(),
+    });
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![blocked_post.clone()],
+    });
+    assert!(sdk.read_status("blocked-post").is_none());
+
+    sdk.dispatch(Command::SignedOut);
+    sdk.dispatch(Command::StatusesUpserted {
+        statuses: vec![blocked_post],
+    });
+    assert!(
+        sdk.read_status("blocked-post").is_some(),
+        "sign-out ends the session-scoped block suppression"
+    );
+}
+
 /// A live notification must be visible even while the held page is still within its TTL.
 #[test]
 fn a_live_notification_prepends_to_a_fresh_notifications_page() {
