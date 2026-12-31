@@ -209,22 +209,35 @@ impl PageEntry {
 
     /// Drops references to a deleted status from this page.
     pub fn remove_status(&mut self, id: &str) {
-        let matches = |status: &Status| {
+        self.remove_statuses_where(|status| {
             status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
-        };
+        });
+    }
+
+    /// Drops every status on this page matching `should_drop`.
+    ///
+    /// Non-timeline pages embed status snapshots by value, so an account or wrapper
+    /// removal cannot be answered by id alone. Status lists and search results drop
+    /// the entry, notifications with a matched inline status leave, and a conversation
+    /// keeps its row with `last_status` cleared.
+    pub fn remove_statuses_where(&mut self, should_drop: impl Fn(&Status) -> bool) {
         match &mut self.items {
-            PageItems::Statuses(items) => items.retain(|status| !matches(status)),
+            PageItems::Statuses(items) => items.retain(|status| !should_drop(status)),
             PageItems::Notifications(items) => {
-                items.retain(|note| note.status.as_ref().is_none_or(|status| !matches(status)));
+                items.retain(|note| {
+                    note.status
+                        .as_ref()
+                        .is_none_or(|status| !should_drop(status))
+                });
             }
             PageItems::Conversations(items) => {
                 for conversation in items {
-                    if conversation.last_status.as_ref().is_some_and(matches) {
+                    if conversation.last_status.as_ref().is_some_and(&should_drop) {
                         conversation.last_status = None;
                     }
                 }
             }
-            PageItems::Search(results) => results.statuses.retain(|status| !matches(status)),
+            PageItems::Search(results) => results.statuses.retain(|status| !should_drop(status)),
             PageItems::Empty
             | PageItems::Accounts(_)
             | PageItems::Scheduled(_)

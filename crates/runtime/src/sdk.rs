@@ -681,6 +681,62 @@ where
         });
     }
 
+    /// Removes every status authored by a blocked account, plus any boost or quote
+    /// wrapper embedding one, from the entity store, timelines, and non-timeline pages.
+    ///
+    /// Wrappers are pruned to a fixed point so a boost of a quote of the account's post
+    /// leaves too. The account entity stays: a blocked profile can still be opened and
+    /// unblocked. Repeated dispatch finds nothing left and leaves the state unchanged.
+    fn remove_account_statuses(&self, account_id: &str) {
+        let removed: HashSet<String> = self.state.statuses.with(|held| {
+            let mut removed = HashSet::new();
+            loop {
+                let mut changed = false;
+                for (id, status) in held {
+                    if !removed.contains(id)
+                        && status_removed_for_account(status, account_id, &removed, 0)
+                    {
+                        removed.insert(id.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            removed
+        });
+        self.state.batch(|| {
+            self.state.statuses.update(|held| {
+                held.retain(|id, _| !removed.contains(id));
+            });
+            self.state.timelines.update(|timelines| {
+                for page in timelines.values_mut() {
+                    page.status_ids.retain(|id| !removed.contains(id));
+                }
+            });
+            self.state.pages.update(|pages| {
+                for entry in pages.values_mut() {
+                    entry.remove_statuses_where(|status| {
+                        status_removed_for_account(status, account_id, &removed, 0)
+                    });
+                }
+            });
+        });
+        {
+            let mut lru = self.status_lru.borrow_mut();
+            for id in &removed {
+                lru.remove(id);
+            }
+        }
+        {
+            let mut stamps = self.status_stamps.borrow_mut();
+            for id in &removed {
+                stamps.remove(id);
+            }
+        }
+    }
+
     /// Forgets everything scoped to the current account, leaving the session
     /// handle itself to the caller so an account switch can replace it in the
     /// same transition.
@@ -840,6 +896,9 @@ where
                 self.apply_accounts_inner(accounts, Freshness::Live, None);
             }
             Command::StatusRemoved(id) => self.remove_status(&id),
+            Command::AccountStatusesRemoved { account_id } => {
+                self.remove_account_statuses(&account_id);
+            }
             Command::PaginationChanged { kind, state } => {
                 self.state.paginators.update(|map| {
                     map.insert(kind, state);
@@ -853,6 +912,12 @@ where
 }
 
 const MAX_EMBEDDED_DEPTH: u8 = 3;
+
+/// How many boost/quote links a status removal walks when matching a blocked account.
+///
+/// Deeper chains stop rather than recurse without bound; the fixed point in
+/// `remove_account_statuses` still removes wrappers whose inner id is already gone.
+const MAX_ACCOUNT_STATUS_DEPTH: u8 = 16;
 
 /// Whether a source stamp makes an otherwise live update older than what is held.
 fn effective_freshness(
@@ -955,6 +1020,34 @@ fn push_status_accounts_bounded(status: &Status, accounts: &mut Vec<Account>, de
 /// Whether `status` is `id` or a boost wrapper around `id`.
 fn references_status(status: &Status, id: &str) -> bool {
     status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
+}
+
+/// Whether `status` belongs to a blocked account or to a chain that embeds one.
+///
+/// A boost or quote wrapper is removed with the post it wraps: keeping the wrapper
+/// would leave the blocked account's words on a timeline that held it only as a boost.
+/// `removed` names ids already marked, so a wrapper around one of them goes too.
+fn status_removed_for_account(
+    status: &Status,
+    account_id: &str,
+    removed: &HashSet<String>,
+    depth: u8,
+) -> bool {
+    if status.account.id == account_id || removed.contains(&status.id) {
+        return true;
+    }
+    if depth >= MAX_ACCOUNT_STATUS_DEPTH {
+        return false;
+    }
+    let next = depth + 1;
+    status
+        .reblog
+        .as_deref()
+        .is_some_and(|inner| status_removed_for_account(inner, account_id, removed, next))
+        || status
+            .quote
+            .as_deref()
+            .is_some_and(|inner| status_removed_for_account(inner, account_id, removed, next))
 }
 
 impl<I, P, C> Sdk<I, P, C>

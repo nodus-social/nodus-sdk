@@ -131,6 +131,16 @@ pub enum Command {
     /// render a hole, and a hole is worse than a shorter page.
     StatusRemoved(String),
 
+    /// Every status authored by an account left the store because the viewer blocked it.
+    ///
+    /// The account entity itself stays, so the blocked profile can still be opened and
+    /// unblocked. A status authored by the account and any boost or quote wrapper
+    /// embedding it are removed together, from timelines and non-timeline pages alike.
+    AccountStatusesRemoved {
+        /// Account whose statuses should leave the store.
+        account_id: String,
+    },
+
     /// A page's [`PaginationState`] changed.
     PaginationChanged {
         /// Page key whose pagination state updated.

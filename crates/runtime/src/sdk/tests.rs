@@ -521,6 +521,363 @@ fn a_delete_event_prunes_boost_wrappers_of_the_deleted_post() {
     );
 }
 
+/// Blocking an account removes its posts and every boost/quote wrapper around them
+/// from timelines and non-timeline pages, while leaving the account and unrelated posts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers timelines, pages, wrappers, and idempotence"
+)]
+#[test]
+fn blocking_an_account_prunes_its_statuses_and_wrappers_from_timelines_and_pages() {
+    use nodus_state::Timeline;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = sdk_with();
+    sdk.dispatch(Command::AccountsUpserted {
+        accounts: vec![account("blocked"), account("friend")],
+    });
+
+    let blocked_post = status_by("blocked-post", "blocked");
+    let blocked_own_boost = boosted_status("blocked-boost-own", "blocked", "friend-orig", "friend");
+    let boost_wrapper = boosted_status(
+        "boost-of-blocked",
+        "friend",
+        "blocked-boost-target",
+        "blocked",
+    );
+    let quote_wrapper = quoted_status(
+        "quote-of-blocked",
+        "friend",
+        "blocked-quote-target",
+        "blocked",
+    );
+    let nested_inner = quoted_status("nested-quote", "friend", "blocked-nested-target", "blocked");
+    let mut nested_boost = status_by("nested-boost", "other-friend");
+    nested_boost.reblog = Some(Box::new(nested_inner));
+    let keep_friend = status_by("keep-friend", "friend");
+    let keep_boost = boosted_status("keep-boost", "other-friend", "keep-friend", "friend");
+    let keep_quote = quoted_status("keep-quote", "other-friend", "keep-friend", "friend");
+
+    let home = vec![
+        blocked_post.clone(),
+        blocked_own_boost.clone(),
+        boost_wrapper.clone(),
+        quote_wrapper.clone(),
+        nested_boost.clone(),
+        keep_friend.clone(),
+        keep_boost.clone(),
+    ];
+    sdk.adopt_page(Timeline::Home, None, home, Some("home-cursor".to_owned()));
+    sdk.adopt_page(
+        Timeline::Local,
+        None,
+        vec![blocked_post.clone(), keep_friend.clone()],
+        None,
+    );
+    sdk.adopt_page(
+        Timeline::Account("blocked".to_owned()),
+        None,
+        vec![blocked_post.clone(), blocked_own_boost.clone()],
+        None,
+    );
+    sdk.adopt_page(
+        Timeline::Account("friend".to_owned()),
+        None,
+        vec![boost_wrapper.clone(), keep_friend.clone()],
+        None,
+    );
+    sdk.adopt_page(
+        Timeline::List("list-1".to_owned()),
+        None,
+        vec![quote_wrapper.clone(), keep_quote.clone()],
+        None,
+    );
+
+    sdk.adopt_items(
+        PageKind::Bookmarks,
+        PageItems::Statuses(vec![
+            blocked_post.clone(),
+            boost_wrapper.clone(),
+            keep_friend.clone(),
+            keep_boost.clone(),
+        ]),
+        Some("bookmark-cursor".to_owned()),
+    );
+    let mut note_blocked = note("n-blocked");
+    note_blocked.status = Some(blocked_post.clone());
+    let mut note_wrapper = note("n-wrapper");
+    note_wrapper.status = Some(boost_wrapper.clone());
+    let mut note_keep = note("n-keep");
+    note_keep.status = Some(keep_friend.clone());
+    sdk.adopt_items(
+        PageKind::Notifications,
+        PageItems::Notifications(vec![
+            note("n-follow"),
+            note_blocked,
+            note_wrapper,
+            note_keep,
+        ]),
+        None,
+    );
+    sdk.adopt_items(
+        PageKind::Conversations,
+        PageItems::Conversations(vec![
+            Conversation {
+                id: "conv-blocked".to_owned(),
+                unread: true,
+                accounts: vec![account("friend")],
+                last_status: Some(quote_wrapper.clone()),
+            },
+            Conversation {
+                id: "conv-keep".to_owned(),
+                unread: false,
+                accounts: vec![account("friend")],
+                last_status: Some(keep_friend.clone()),
+            },
+        ]),
+        None,
+    );
+    sdk.adopt_items(
+        PageKind::Search("blocked".to_owned()),
+        PageItems::Search(Box::new(SearchResults {
+            accounts: vec![account("blocked")],
+            statuses: vec![
+                blocked_post.clone(),
+                boost_wrapper.clone(),
+                keep_friend.clone(),
+            ],
+            hashtags: Vec::new(),
+        })),
+        None,
+    );
+    sdk.adopt_items(
+        PageKind::Followers("friend".to_owned()),
+        PageItems::Accounts(vec![account("blocked")]),
+        None,
+    );
+
+    let status_bumps = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let sink = std::rc::Rc::clone(&status_bumps);
+    let _status_sub = sdk
+        .state()
+        .statuses
+        .subscribe(move || sink.set(sink.get() + 1));
+    let timeline_bumps = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let sink = std::rc::Rc::clone(&timeline_bumps);
+    let _timeline_sub = sdk
+        .state()
+        .timelines
+        .subscribe(move || sink.set(sink.get() + 1));
+    let page_bumps = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let sink = std::rc::Rc::clone(&page_bumps);
+    let _page_sub = sdk
+        .state()
+        .pages
+        .subscribe(move || sink.set(sink.get() + 1));
+
+    sdk.dispatch(Command::AccountStatusesRemoved {
+        account_id: "blocked".to_owned(),
+    });
+
+    assert!(status_bumps.get() > 0);
+    assert!(timeline_bumps.get() > 0);
+    assert!(page_bumps.get() > 0);
+
+    for removed in [
+        "blocked-post",
+        "blocked-boost-own",
+        "blocked-boost-target",
+        "blocked-quote-target",
+        "blocked-nested-target",
+        "boost-of-blocked",
+        "quote-of-blocked",
+        "nested-boost",
+        "nested-quote",
+    ] {
+        assert!(
+            sdk.read_status(removed).is_none(),
+            "{removed} must leave the entity store"
+        );
+    }
+    for kept in ["keep-friend", "keep-boost", "keep-quote"] {
+        assert!(
+            sdk.read_status(kept).is_some(),
+            "{kept} must stay in the entity store"
+        );
+    }
+    assert!(
+        sdk.read_account("blocked").is_some(),
+        "the account entity stays so the profile can still be viewed and unblocked"
+    );
+
+    let (home_after, home_cursor) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        home_after
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep-friend", "keep-boost"]
+    );
+    assert_eq!(home_cursor.as_deref(), Some("home-cursor"));
+    let (local_after, _) = sdk.read_timeline(&TimelineRequest::Local);
+    assert_eq!(
+        local_after
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep-friend"]
+    );
+    let (blocked_profile, _) = sdk.read_timeline(&TimelineRequest::Account("blocked"));
+    assert_eq!(
+        blocked_profile,
+        Vec::new(),
+        "blocked profile posts leave the timeline"
+    );
+    let (friend_profile, _) = sdk.read_timeline(&TimelineRequest::Account("friend"));
+    assert_eq!(
+        friend_profile
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep-friend"]
+    );
+    let (list_after, _) = sdk.read_timeline(&TimelineRequest::List("list-1"));
+    assert_eq!(
+        list_after
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep-quote"]
+    );
+
+    sdk.state().timelines.with(|timelines| {
+        sdk.state().statuses.with(|statuses| {
+            for page in timelines.values() {
+                for id in &page.status_ids {
+                    assert!(
+                        statuses.contains_key(id),
+                        "timeline id {id} must not be left dangling"
+                    );
+                }
+            }
+        });
+    });
+
+    let bookmarks = sdk
+        .page(&PageKind::Bookmarks)
+        .expect("bookmarks page stays");
+    assert_eq!(bookmarks.cursor.as_deref(), Some("bookmark-cursor"));
+    if let PageItems::Statuses(items) = bookmarks.items {
+        assert_eq!(
+            items
+                .iter()
+                .map(|status| status.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep-friend", "keep-boost"]
+        );
+    } else {
+        panic!("expected statuses page");
+    }
+    let notifications = sdk
+        .page(&PageKind::Notifications)
+        .expect("notifications page stays");
+    if let PageItems::Notifications(items) = notifications.items {
+        assert_eq!(
+            items
+                .iter()
+                .map(|note| note.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n-follow", "n-keep"]
+        );
+    } else {
+        panic!("expected notifications page");
+    }
+    let conversations = sdk
+        .page(&PageKind::Conversations)
+        .expect("conversations page stays");
+    if let PageItems::Conversations(items) = conversations.items {
+        assert_eq!(items.len(), 2);
+        assert!(items[0].last_status.is_none());
+        assert_eq!(
+            items[1]
+                .last_status
+                .as_ref()
+                .map(|status| status.id.as_str()),
+            Some("keep-friend")
+        );
+    } else {
+        panic!("expected conversations page");
+    }
+    let search = sdk
+        .page(&PageKind::Search("blocked".to_owned()))
+        .expect("search page stays");
+    if let PageItems::Search(results) = search.items {
+        assert_eq!(
+            results
+                .statuses
+                .iter()
+                .map(|status| status.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep-friend"]
+        );
+    } else {
+        panic!("expected search page");
+    }
+    assert!(
+        sdk.page(&PageKind::Followers("friend".to_owned()))
+            .is_some(),
+        "unrelated page keys stay"
+    );
+
+    let timelines_before = sdk.state().timelines.get();
+    let pages_before = sdk.state().pages.get();
+    let statuses_before = sdk.state().statuses.get();
+    sdk.dispatch(Command::AccountStatusesRemoved {
+        account_id: "blocked".to_owned(),
+    });
+    assert_eq!(sdk.state().timelines.get(), timelines_before);
+    assert_eq!(sdk.state().pages.get(), pages_before);
+    assert_eq!(sdk.state().statuses.get(), statuses_before);
+}
+
+/// A cleaned home timeline is what gets persisted, so a reload cannot restore the boost.
+#[test]
+fn blocking_an_account_rewrites_the_persisted_home_cache_without_its_boost() {
+    let cache = SharedCache(std::rc::Rc::new(MemoryPersistence::new()));
+    let first_sdk = Sdk::new(
+        Pages::of_statuses(vec![vec![
+            boosted_status("boost-blocked", "friend", "blocked-post", "blocked"),
+            status("keep"),
+        ]]),
+        cache.clone(),
+        FixedClock::at(1_000),
+    );
+    first_sdk.adopt_session(signed_in_session());
+    block_on(first_sdk.load_timeline(TimelineRequest::Home, None, 20)).expect("initial load");
+    block_on(first_sdk.cache_home_timeline("remote.test")).expect("initial cache");
+
+    first_sdk.dispatch(Command::AccountStatusesRemoved {
+        account_id: "blocked".to_owned(),
+    });
+    block_on(first_sdk.cache_home_timeline("remote.test")).expect("rewrites clean cache");
+
+    let second_sdk = Sdk::new(Pages::of(Vec::new()), cache, FixedClock::at(5_000));
+    second_sdk.adopt_session(signed_in_session());
+    block_on(second_sdk.restore_home_timeline("remote.test"));
+
+    let (restored, _) = second_sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        restored
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep"],
+        "the restored home timeline must not bring the boost wrapper back"
+    );
+    assert!(second_sdk.read_status("boost-blocked").is_none());
+    assert!(second_sdk.read_status("blocked-post").is_none());
+}
+
 /// A live notification must be visible even while the held page is still within its TTL.
 #[test]
 fn a_live_notification_prepends_to_a_fresh_notifications_page() {
@@ -660,6 +1017,21 @@ fn boosted_status(id: &str, booster: &str, original_id: &str, author: &str) -> S
     let mut outer = status(id);
     outer.account = account(booster);
     outer.reblog = Some(Box::new(inner));
+    outer
+}
+
+fn status_by(id: &str, author: &str) -> Status {
+    let mut status = status(id);
+    status.account = account(author);
+    status
+}
+
+fn quoted_status(id: &str, quoter: &str, quoted_id: &str, author: &str) -> Status {
+    let mut inner = status(quoted_id);
+    inner.account = account(author);
+    let mut outer = status(id);
+    outer.account = account(quoter);
+    outer.quote = Some(Box::new(inner));
     outer
 }
 
