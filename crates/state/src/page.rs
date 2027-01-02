@@ -208,10 +208,11 @@ impl PageEntry {
     }
 
     /// Drops references to a deleted status from this page.
+    ///
+    /// Walks quote and boost chains to the same bounded depth the entity store uses, so
+    /// deleting a quoted or deeply boosted post removes its wrappers too.
     pub fn remove_status(&mut self, id: &str) {
-        self.remove_statuses_where(|status| {
-            status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
-        });
+        self.remove_statuses_where(|status| status_references_id(status, id, 0));
     }
 
     /// Drops every status on this page matching `should_drop`.
@@ -252,6 +253,26 @@ impl PageEntry {
         self.fetched_at
             .is_some_and(|fetched| now.saturating_sub(fetched) < ttl_ms)
     }
+}
+
+const MAX_STATUS_REMOVAL_DEPTH: u8 = 16;
+
+fn status_references_id(status: &Status, id: &str, depth: u8) -> bool {
+    if status.id == id {
+        return true;
+    }
+    if depth >= MAX_STATUS_REMOVAL_DEPTH {
+        return false;
+    }
+    let next = depth + 1;
+    status
+        .reblog
+        .as_deref()
+        .is_some_and(|inner| status_references_id(inner, id, next))
+        || status
+            .quote
+            .as_deref()
+            .is_some_and(|inner| status_references_id(inner, id, next))
 }
 
 fn extend_unique<T>(mine: &mut Vec<T>, theirs: Vec<T>, keep: &[bool]) {
@@ -476,5 +497,31 @@ mod tests {
         } else {
             panic!("expected search");
         }
+    }
+
+    #[test]
+    fn remove_status_walks_quotes_and_deep_reblogs() {
+        let mut quoted_wrapper = status("quote-wrapper");
+        quoted_wrapper.quote = Some(Box::new(status("quoted")));
+
+        let mut inner = status("deep-inner");
+        inner.id = "deep-inner".to_owned();
+        let mut middle = status("deep-middle");
+        middle.id = "deep-middle".to_owned();
+        middle.reblog = Some(Box::new(inner));
+        let mut outer = status("deep-outer");
+        outer.id = "deep-outer".to_owned();
+        outer.reblog = Some(Box::new(middle));
+
+        let mut page = PageEntry {
+            items: PageItems::Statuses(vec![quoted_wrapper, outer, status("keep")]),
+            cursor: None,
+            fetched_at: None,
+        };
+        page.remove_status("quoted");
+        assert_eq!(page.items.ids(), vec!["deep-outer", "keep"]);
+
+        page.remove_status("deep-inner");
+        assert_eq!(page.items.ids(), vec!["keep"]);
     }
 }

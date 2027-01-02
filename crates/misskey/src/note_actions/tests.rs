@@ -4,8 +4,9 @@ use core::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use nodus_client_core::actions::StatusActions;
 use nodus_client_core::rest::{HttpRequest, HttpResponse, Transport};
-use nodus_client_core::{Instance, Result};
+use nodus_client_core::{Error, Instance, Result};
 use serde_json::{Value, json};
 
 use crate::MisskeyInstance;
@@ -251,6 +252,41 @@ fn unreact_accepts_a_204_no_content_response_then_reads_the_tally() {
     );
     assert_eq!(requests[1].url, "https://misskey.example/api/notes/show");
     assert!(reactions.is_empty());
+}
+
+#[test]
+fn status_actions_maps_favourite_and_returns_structured_unsupported_for_the_rest() {
+    let note = json!({
+        "id": "n1",
+        "createdAt": "2026-11-12T03:00:00.000Z",
+        "text": "hello",
+        "isFavorited": true,
+        "user": { "id": "u1", "username": "alice" }
+    });
+    let (client, requests) = instance_with(vec![
+        ok_json(&json!({ "isFavorited": true })),
+        ok_json(&note),
+    ]);
+
+    let status = block_on(StatusActions::favourite(&client, "n1")).expect("favourite");
+
+    assert!(status.favourited);
+    assert!(!status.bookmarked);
+    let sent = requests.borrow();
+    assert_eq!(
+        sent[0].url,
+        "https://misskey.example/api/notes/favorites/create"
+    );
+    assert_eq!(sent[1].url, "https://misskey.example/api/notes/show");
+
+    assert!(matches!(
+        block_on(StatusActions::bookmark(&client, "n1")),
+        Err(Error::Unsupported("bookmarking"))
+    ));
+    assert!(matches!(
+        block_on(StatusActions::reblog(&client, "n1")),
+        Err(Error::Unsupported("boosting"))
+    ));
 }
 
 #[test]

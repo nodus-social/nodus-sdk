@@ -27,7 +27,7 @@ pub enum SendErrorKind {
 
 /// One queued write operation waiting to be delivered to the instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[expect(
+#[allow(
     clippy::large_enum_variant,
     reason = "a queued post owns its full draft; boxing it would only move the allocation to deserialization"
 )]
@@ -97,6 +97,49 @@ pub struct SendQueueState {
     /// True when an item encountered a permanent error or exhausted retries, blocking FIFO flush.
     #[serde(default)]
     pub wedged: bool,
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Plain text a status body represents, for comparison with a draft.
+fn status_plain_text(status: &Status) -> String {
+    if let Some(source) = status.content_source.as_deref() {
+        let trimmed = source.trim();
+        if !trimmed.is_empty() {
+            return normalize_whitespace(trimmed);
+        }
+    }
+    normalize_whitespace(&strip_html(&status.content))
+}
+
+fn strip_html(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                text.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&text)
+}
+
+fn decode_html_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
 }
 
 impl SendQueueState {
@@ -236,14 +279,20 @@ impl SendQueueState {
     }
 
     /// Reconciles an incoming remote status against an in-flight/pending local echo.
+    ///
+    /// Identity is matched by transaction/idempotency key or by plain text, never by
+    /// raw `Status::content` HTML: Mastodon/Nodus serialise the body as `<p>…</p>`
+    /// while the draft holds plain text. `content_source` is preferred when the
+    /// instance sends it; otherwise tags and common entities are stripped for comparison.
     pub fn reconcile_remote_echo(&mut self, status: &Status) -> Option<String> {
         let matched = self.items.iter().find_map(|item| {
             let QueuedAction::PostStatus(draft) = &item.action else {
                 return None;
             };
-            let id_match = item.txn_id == status.id;
+            let id_match = item.txn_id == status.id
+                || draft.idempotency_key.as_deref() == Some(status.id.as_str());
             let content_match = matches!(item.status, LocalEchoStatus::Sending)
-                && draft.text.trim() == status.content.trim()
+                && normalize_whitespace(&draft.text) == status_plain_text(status)
                 && draft.in_reply_to_id == status.in_reply_to_id;
             (id_match || content_match).then(|| item.txn_id.clone())
         })?;
@@ -272,6 +321,27 @@ impl SendQueueState {
                 item.status = LocalEchoStatus::Pending;
             }
         }
+    }
+
+    /// Recovers items a previous process left in [`LocalEchoStatus::Sending`].
+    ///
+    /// An interrupted send may already have reached the instance (for example a
+    /// successful POST whose queue-state write failed). Marking it failed and wedged
+    /// stops restore + flush from blindly posting it again until the caller verifies
+    /// and retries it explicitly.
+    pub fn recover_interrupted(&mut self) {
+        for item in &mut self.items {
+            if matches!(item.status, LocalEchoStatus::Sending) {
+                item.status = LocalEchoStatus::Failed {
+                    error: "interrupted while sending; verify on the instance before retrying"
+                        .to_owned(),
+                    retries: 1,
+                };
+                item.error_kind = Some(SendErrorKind::Permanent);
+                item.next_retry_at = None;
+            }
+        }
+        self.recompute_wedged();
     }
 
     /// Removes `txn_id` from the queue, returning whether it was present.
@@ -438,5 +508,75 @@ mod tests {
         assert_eq!(q.pending_count(), 1);
         assert!(q.remove("txn-1"));
         assert_eq!(q.items, Vec::<QueuedItem>::new());
+    }
+
+    fn queued_post(text: &str) -> SendQueueState {
+        let mut q = SendQueueState::default();
+        q.enqueue(QueuedItem {
+            txn_id: "local-1".to_owned(),
+            action: QueuedAction::PostStatus(Draft {
+                text: text.to_owned(),
+                visibility: Visibility::Public,
+                in_reply_to_id: None,
+                idempotency_key: Some("local-1".to_owned()),
+                media_ids: Vec::new(),
+                spoiler_text: String::new(),
+                sensitive: false,
+                poll: None,
+                language: None,
+                place: None,
+                event: None,
+                group_id: None,
+            }),
+            created_at: 42,
+            status: LocalEchoStatus::Pending,
+            parent_txn_id: None,
+            next_retry_at: None,
+            error_kind: None,
+        });
+        q
+    }
+
+    #[test]
+    fn reconcile_remote_echo_matches_plain_html_and_content_source() {
+        let mut html_queue = queued_post("echo & me");
+        let mut remote = html_queue.local_echoes(&author())[0].clone();
+        remote.id = "srv-1".to_owned();
+        remote.content = "<p>echo &amp; me</p>".to_owned();
+        remote.content_source = None;
+        html_queue.mark_sending("local-1");
+        assert_eq!(
+            html_queue.reconcile_remote_echo(&remote).as_deref(),
+            Some("local-1"),
+            "HTML paragraph markup must not prevent plain-text matching"
+        );
+
+        let mut source_queue = queued_post("source text");
+        let mut source_status = source_queue.local_echoes(&author())[0].clone();
+        source_status.id = "srv-2".to_owned();
+        source_status.content = "<p>different rendering</p>".to_owned();
+        source_status.content_source = Some("source text".to_owned());
+        source_queue.mark_sending("local-1");
+        assert_eq!(
+            source_queue
+                .reconcile_remote_echo(&source_status)
+                .as_deref(),
+            Some("local-1"),
+            "content_source is authoritative when present"
+        );
+    }
+
+    #[test]
+    fn recover_interrupted_does_not_blindly_resend_sending_items() {
+        let mut q = queued_post("already may have sent");
+        q.mark_sending("local-1");
+        q.recover_interrupted();
+        assert_eq!(q.pending_count(), 0);
+        assert_eq!(q.failed_count(), 1);
+        assert!(q.wedged);
+        assert!(!q.is_ready(&q.items[0], i64::MAX));
+        assert!(q.retry("local-1"));
+        assert_eq!(q.pending_count(), 1);
+        assert!(!q.wedged);
     }
 }

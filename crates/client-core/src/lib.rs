@@ -20,6 +20,20 @@ pub use api::{InstanceApi, Streaming};
 pub use model::*;
 pub use sync_api::SyncApi;
 
+/// Whether a failed transport call is worth retrying automatically.
+///
+/// Offline send queues classify failures by error variant and HTTP status rather
+/// than by formatting the error for a log line: a timeout or 5xx should back off
+/// and retry, while validation, auth, and unsupported-operation failures must stop
+/// until the caller acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorDisposition {
+    /// Network failure, timeout, rate limit, or server-side 5xx: retry with backoff.
+    Transient,
+    /// Request, auth, or capability failure: do not retry automatically.
+    Permanent,
+}
+
 use url::Url;
 
 /// Why a client operation failed.
@@ -72,6 +86,30 @@ pub enum Error {
         /// The request that failed, e.g. `GET /api/v1/favourites`.
         verb: &'static str,
     },
+}
+
+impl Error {
+    /// Classify this error for automatic retry policy.
+    #[must_use]
+    pub const fn disposition(&self) -> ErrorDisposition {
+        match self {
+            Self::Status { status, .. } => {
+                if matches!(*status, 408 | 425 | 429 | 500..=599) {
+                    ErrorDisposition::Transient
+                } else {
+                    ErrorDisposition::Permanent
+                }
+            }
+            Self::RateLimited { .. } | Self::Transport(_) | Self::Decode(_) => {
+                ErrorDisposition::Transient
+            }
+            Self::Unauthorized
+            | Self::Unsupported(_)
+            | Self::PreferenceRefused(_)
+            | Self::MigrationRefused(_)
+            | Self::UnsupportedCapability { .. } => ErrorDisposition::Permanent,
+        }
+    }
 }
 
 /// Result alias used by every operation in this crate.
@@ -173,6 +211,60 @@ mod tests {
         assert!(rendered.contains("<redacted>"));
         assert!(rendered.contains("client-id"));
         assert!(rendered.contains("https://app.example/callback"));
+    }
+
+    #[test]
+    fn error_disposition_classifies_status_codes_and_variants() {
+        for status in [408, 425, 429, 500, 502, 503, 599] {
+            assert_eq!(
+                Error::Status {
+                    status,
+                    message: String::new(),
+                }
+                .disposition(),
+                ErrorDisposition::Transient,
+                "status {status} is retryable"
+            );
+        }
+        for status in [400, 401, 403, 404, 409, 413, 422, 499] {
+            assert_eq!(
+                Error::Status {
+                    status,
+                    message: String::new(),
+                }
+                .disposition(),
+                ErrorDisposition::Permanent,
+                "status {status} is permanent"
+            );
+        }
+        assert_eq!(
+            Error::RateLimited { retry_after_s: 5 }.disposition(),
+            ErrorDisposition::Transient
+        );
+        assert_eq!(
+            Error::Transport("connection reset".to_owned()).disposition(),
+            ErrorDisposition::Transient
+        );
+        assert_eq!(
+            Error::Decode("truncated".to_owned()).disposition(),
+            ErrorDisposition::Transient
+        );
+        assert_eq!(
+            Error::Unauthorized.disposition(),
+            ErrorDisposition::Permanent
+        );
+        assert_eq!(
+            Error::Unsupported("boosting").disposition(),
+            ErrorDisposition::Permanent
+        );
+        assert_eq!(
+            Error::UnsupportedCapability {
+                feature: "quote",
+                verb: "POST /api/v1/statuses",
+            }
+            .disposition(),
+            ErrorDisposition::Permanent
+        );
     }
 
     #[test]

@@ -2547,6 +2547,11 @@ fn sign_out_mid_page_fetch_discards_the_page() {
             .with(std::collections::HashMap::is_empty)
     );
     assert!(sdk.state().pages.with(std::collections::HashMap::is_empty));
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        nodus_state::PaginationState::Idle,
+        "sign-out resets the loading paginator"
+    );
 }
 
 #[test]
@@ -3138,5 +3143,884 @@ fn cached_status_restore_preserves_richer_existing_status_content() {
         sdk.read_timeline(&TimelineRequest::Home).0.len(),
         1,
         "the cached home page still restores its ids"
+    );
+}
+
+#[test]
+fn fill_timeline_gap_splices_a_head_gap_without_moving_it_to_the_front() {
+    use nodus_state::Timeline;
+
+    let sdk = Sdk::new(
+        Pages::of(vec![vec!["28", "20"]]),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("20"), status("19")],
+        Some("19".to_owned()),
+        1_000,
+        false,
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("30"), status("29")],
+        Some("29".to_owned()),
+        2_000,
+        false,
+    );
+    let gap_id = sdk
+        .state()
+        .timelines
+        .with(|timelines| {
+            timelines
+                .get(&(Timeline::Home, None))
+                .and_then(|page| page.gaps.first().map(|gap| gap.id))
+        })
+        .expect("disjoint head records a gap");
+
+    assert!(
+        block_on(sdk.fill_timeline_gap(TimelineRequest::Home, gap_id, 20))
+            .expect("gap fetch succeeds")
+    );
+    let (statuses, cursor) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["30", "29", "28", "20", "19"]
+    );
+    assert_eq!(
+        cursor.as_deref(),
+        Some("19"),
+        "older cursor stays untouched"
+    );
+    assert!(
+        sdk.state().timelines.with(|timelines| {
+            timelines
+                .get(&(Timeline::Home, None))
+                .is_some_and(|page| page.gaps.is_empty())
+        }),
+        "overlap with the older chunk closes the gap"
+    );
+}
+
+#[test]
+fn fill_timeline_gap_handles_middle_and_multiple_gaps_with_continuation() {
+    use nodus_state::Timeline;
+
+    let sdk = Sdk::new(
+        Pages::of(vec![vec!["18"], vec!["17", "10"]]),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("10"), status("9")],
+        Some("9".to_owned()),
+        1_000,
+        false,
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("20"), status("19")],
+        Some("19".to_owned()),
+        2_000,
+        false,
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("30"), status("29")],
+        Some("29".to_owned()),
+        3_000,
+        false,
+    );
+    let gaps = sdk.state().timelines.with(|timelines| {
+        timelines
+            .get(&(Timeline::Home, None))
+            .map(|page| page.gaps.clone())
+            .unwrap_or_default()
+    });
+    assert_eq!(gaps.len(), 2);
+    let middle = gaps
+        .iter()
+        .find(|gap| gap.max_id == "19")
+        .expect("middle gap cursor");
+
+    assert!(
+        block_on(sdk.fill_timeline_gap(TimelineRequest::Home, middle.id, 20))
+            .expect("middle gap fetch succeeds")
+    );
+    let after_first = sdk.read_timeline(&TimelineRequest::Home).0;
+    assert_eq!(
+        after_first
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["30", "29", "20", "19", "18", "10", "9"]
+    );
+    let continuation = sdk
+        .state()
+        .timelines
+        .with(|timelines| {
+            timelines
+                .get(&(Timeline::Home, None))
+                .and_then(|page| page.gaps.iter().find(|gap| gap.max_id == "18").cloned())
+        })
+        .expect("continuation gap stays inside the middle window");
+    assert_eq!(continuation.after.as_deref(), Some("18"));
+
+    assert!(
+        block_on(sdk.fill_timeline_gap(TimelineRequest::Home, continuation.id, 20))
+            .expect("continuation fetch succeeds")
+    );
+    let after_second = sdk.read_timeline(&TimelineRequest::Home).0;
+    assert_eq!(
+        after_second
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["30", "29", "20", "19", "18", "17", "10", "9"]
+    );
+    assert_eq!(
+        sdk.state().timelines.with(|timelines| timelines
+            .get(&(Timeline::Home, None))
+            .map(|page| page.gaps.len())),
+        Some(1),
+        "closing the middle gap leaves the head gap untouched"
+    );
+}
+
+#[test]
+fn stale_continuation_resets_its_loading_paginator_to_idle() {
+    use nodus_state::PaginationState;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let mut instance = RichInstance::default();
+    let page_two_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let refresh_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(page_two_slot.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(refresh_slot.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+    sdk.adopt_items(
+        PageKind::Notifications,
+        PageItems::Notifications(vec![note("first")]),
+        Some("cursor-1".to_owned()),
+    );
+
+    let mut page_two =
+        core::pin::pin!(sdk.ensure_page(PageKind::Notifications, Some("cursor-1"), 20, 0));
+    poll_pending(page_two.as_mut());
+    let mut refresh = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 20, 0));
+    poll_pending(refresh.as_mut());
+
+    *refresh_slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("new-1")]).with_next(Some("cursor-new".to_owned()))
+    ));
+    assert!(poll_ready(refresh.as_mut()).expect("refresh resolves"));
+
+    *page_two_slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("old-2")]).with_next(Some("cursor-2".to_owned()))
+    ));
+    assert!(!poll_ready(page_two.as_mut()).expect("continuation resolves"));
+
+    // The refresh left the paginator Idle; the stale continuation must not latch LoadingMore.
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::Idle
+    );
+}
+
+#[test]
+fn account_switch_keeps_new_session_in_flight_markers_until_their_own_guard_drops() {
+    use nodus_state::TimelineRequest;
+    use nodus_state::page::PageKind;
+
+    let mut instance = RichInstance::default();
+    let old_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let new_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let duplicate_slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(old_slot.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(new_slot.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(duplicate_slot.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut old_request = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 20, 0));
+    poll_pending(old_request.as_mut());
+
+    sdk.dispatch(Command::SignedIn(session_on("remote.test", "acct-b")));
+    let mut new_request = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 20, 0));
+    poll_pending(new_request.as_mut());
+
+    *old_slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("old")]).with_next(Some("old-2".to_owned()))
+    ));
+    assert!(!poll_ready(old_request.as_mut()).expect("old request resolves"));
+    assert_eq!(
+        sdk.in_flight_pages.borrow().len(),
+        1,
+        "the old session's guard must not remove the new session's in-flight key"
+    );
+
+    // While the new request is still pending, a duplicate is deduplicated rather than
+    // inserting a second copy of the same (epoch, kind, cursor) key.
+    assert!(
+        !block_on(sdk.ensure_page(PageKind::Notifications, None, 20, 0))
+            .expect("duplicate is ignored")
+    );
+    *new_slot.borrow_mut() = Some(Ok(
+        Page::new(vec![note("new")]).with_next(Some("new-2".to_owned()))
+    ));
+    assert!(poll_ready(new_request.as_mut()).expect("new request resolves"));
+    assert!(sdk.in_flight_pages.borrow().is_empty());
+
+    // Same compare-and-remove for timeline guards.
+    let instance = Pages::of(Vec::new());
+    let timeline_old: GateSlot<Result<Page<Status>, Unavailable>> = pending_slot();
+    let timeline_new: GateSlot<Result<Page<Status>, Unavailable>> = pending_slot();
+    instance
+        .timeline_gates
+        .borrow_mut()
+        .push_back(timeline_old.clone());
+    instance
+        .timeline_gates
+        .borrow_mut()
+        .push_back(timeline_new.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+    let mut old_timeline = core::pin::pin!(sdk.ensure_timeline(TimelineRequest::Home, None, 20, 0));
+    poll_pending(old_timeline.as_mut());
+    sdk.dispatch(Command::SignedIn(session_on("remote.test", "acct-b")));
+    let mut new_timeline = core::pin::pin!(sdk.ensure_timeline(TimelineRequest::Home, None, 20, 0));
+    poll_pending(new_timeline.as_mut());
+
+    *timeline_old.borrow_mut() = Some(Ok(
+        Page::new(vec![status("old-session")]).with_next(Some("old-2".to_owned()))
+    ));
+    assert!(
+        poll_ready(old_timeline.as_mut())
+            .expect("old timeline resolves")
+            .is_none()
+    );
+    assert_eq!(
+        sdk.in_flight_timelines.borrow().len(),
+        1,
+        "the old session's timeline guard must not remove the new key"
+    );
+    *timeline_new.borrow_mut() = Some(Ok(
+        Page::new(vec![status("new-session")]).with_next(Some("new-2".to_owned()))
+    ));
+    assert!(
+        poll_ready(new_timeline.as_mut())
+            .expect("new timeline resolves")
+            .is_some()
+    );
+    assert!(sdk.in_flight_timelines.borrow().is_empty());
+}
+
+#[test]
+fn pending_first_page_backfill_does_not_stick_pagination() {
+    use nodus_state::PaginationState;
+    use nodus_state::page::PageKind;
+
+    let mut instance = RichInstance::default();
+    let first: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let second: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(first.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(second.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut initial = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 10, 0));
+    poll_pending(initial.as_mut());
+    *first.borrow_mut() = Some(Ok(Page::new(vec![note("n1")])
+        .with_next(None)
+        .with_backfill_pending(true)));
+    assert!(poll_ready(initial.as_mut()).expect("first page resolves"));
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::Idle
+    );
+    assert_eq!(
+        sdk.page(&PageKind::Notifications)
+            .and_then(|entry| entry.cursor),
+        Some("n1".to_owned()),
+        "a pending first page derives its continuation cursor from its last item"
+    );
+
+    let mut next = core::pin::pin!(sdk.paginate_next(PageKind::Notifications, 10));
+    poll_pending(next.as_mut());
+    *second.borrow_mut() = Some(Ok(Page::new(vec![note("n2")]).with_next(None)));
+    assert!(poll_ready(next.as_mut()).expect("next page resolves"));
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::HitEnd
+    );
+}
+
+#[test]
+fn pending_empty_first_page_can_be_retried_by_paginate_next() {
+    use nodus_state::PaginationState;
+    use nodus_state::page::PageKind;
+
+    let mut instance = RichInstance::default();
+    let first: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    let second: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(first.clone());
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(second.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut initial = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 10, 0));
+    poll_pending(initial.as_mut());
+    *first.borrow_mut() = Some(Ok(Page::new(Vec::new())
+        .with_next(None)
+        .with_backfill_pending(true)));
+    assert!(poll_ready(initial.as_mut()).expect("empty first page resolves"));
+    assert!(sdk.page(&PageKind::Notifications).is_some());
+
+    let mut retry = core::pin::pin!(sdk.paginate_next(PageKind::Notifications, 10));
+    poll_pending(retry.as_mut());
+    *second.borrow_mut() = Some(Ok(
+        Page::new(vec![note("n1")]).with_next(Some("cursor-1".to_owned()))
+    ));
+    assert!(poll_ready(retry.as_mut()).expect("pending first page retries"));
+    assert_eq!(
+        sdk.pagination_state(&PageKind::Notifications),
+        PaginationState::Idle
+    );
+    assert_eq!(
+        sdk.page(&PageKind::Notifications)
+            .and_then(|entry| entry.cursor),
+        Some("cursor-1".to_owned())
+    );
+}
+
+#[test]
+fn timeline_append_does_not_roll_back_cursor_on_an_empty_older_page() {
+    let instance = Pages::of(vec![vec!["1", "2"], vec![]]);
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    let request = TimelineRequest::Home;
+    block_on(sdk.load_timeline(request.clone(), None, 20)).expect("first page");
+    block_on(sdk.load_timeline(request.clone(), Some("2"), 20)).expect("empty older page");
+    assert_eq!(
+        sdk.read_timeline(&request).1.as_deref(),
+        Some("2"),
+        "an empty continuation must not clear the held cursor"
+    );
+}
+
+#[test]
+fn eviction_and_sign_out_clear_stamps_and_backfill_markers() {
+    use nodus_state::CacheLimits;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = Sdk::new(
+        RichInstance::default(),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    )
+    .with_cache_limits(CacheLimits {
+        max_pages: 1,
+        max_statuses: 1,
+        max_accounts: 1,
+    });
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    sdk.apply_cached_statuses(vec![status("s1")], Some(100));
+    sdk.apply_cached_statuses(vec![status("s2")], Some(200));
+    assert!(sdk.read_status("s1").is_none());
+    assert!(
+        !sdk.status_stamps.borrow().contains_key("s1"),
+        "evicted statuses drop their freshness stamp"
+    );
+    assert!(sdk.status_stamps.borrow().contains_key("s2"));
+
+    let account_sdk = Sdk::new(
+        RichInstance::default(),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    )
+    .with_cache_limits(CacheLimits {
+        max_pages: 1,
+        max_statuses: 1,
+        max_accounts: 1,
+    });
+    account_sdk.adopt_session(session_on("remote.test", "acct-a"));
+    account_sdk.apply_cached_accounts(vec![account("a1")], Some(100));
+    account_sdk.apply_cached_accounts(vec![account("a2")], Some(200));
+    assert!(account_sdk.read_account("a1").is_none());
+    assert!(!account_sdk.account_stamps.borrow().contains_key("a1"));
+    assert!(account_sdk.account_stamps.borrow().contains_key("a2"));
+
+    sdk.adopt_items(PageKind::Filters, PageItems::Filters(Vec::new()), None);
+    sdk.backfill_pending_pages
+        .borrow_mut()
+        .insert(PageKind::Filters);
+    sdk.adopt_items(PageKind::Mutes, PageItems::Accounts(Vec::new()), None);
+    assert!(
+        !sdk.backfill_pending_pages
+            .borrow()
+            .contains(&PageKind::Filters),
+        "evicting a page clears its pending backfill marker"
+    );
+
+    sdk.backfill_pending_pages
+        .borrow_mut()
+        .insert(PageKind::Blocks);
+    block_on(sdk.sign_out()).expect("sign out");
+    assert!(sdk.backfill_pending_pages.borrow().is_empty());
+}
+
+#[test]
+fn pinned_search_and_conversation_content_survives_cache_eviction() {
+    use nodus_state::CacheLimits;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = Sdk::new(
+        RichInstance::default(),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    )
+    .with_cache_limits(CacheLimits {
+        max_pages: 8,
+        max_statuses: 1,
+        max_accounts: 1,
+    });
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let search_status = boosted_status(
+        "search-wrapper",
+        "search-booster",
+        "search-orig",
+        "search-author",
+    );
+    let conversation_status = status_by("conv-status", "conv-author");
+    sdk.adopt_items(
+        PageKind::Search("q".to_owned()),
+        PageItems::Search(Box::new(SearchResults {
+            accounts: vec![account("conv-author")],
+            statuses: vec![search_status],
+            hashtags: Vec::new(),
+        })),
+        None,
+    );
+    sdk.adopt_items(
+        PageKind::Conversations,
+        PageItems::Conversations(vec![Conversation {
+            id: "conv".to_owned(),
+            unread: false,
+            accounts: vec![account("conv-author")],
+            last_status: Some(conversation_status),
+        }]),
+        None,
+    );
+    sdk.apply_statuses(vec![status("unpinned-new")]);
+
+    assert!(sdk.read_status("search-wrapper").is_some());
+    assert!(sdk.read_status("search-orig").is_some());
+    assert!(sdk.read_status("conv-status").is_some());
+    assert!(sdk.read_account("search-booster").is_some());
+    assert!(sdk.read_account("search-author").is_some());
+    assert!(sdk.read_account("conv-author").is_some());
+    assert!(
+        sdk.read_status("unpinned-new").is_none(),
+        "eviction still bounds an unpinned status"
+    );
+}
+
+#[test]
+fn timeline_capacity_keeps_applied_head_ids_resolving() {
+    use nodus_state::CacheLimits;
+    use nodus_state::Timeline;
+
+    let sdk = Sdk::new(
+        RichInstance::default(),
+        MemoryPersistence::new(),
+        FixedClock::at(1_000),
+    )
+    .with_cache_limits(CacheLimits {
+        max_pages: 8,
+        max_statuses: 2,
+        max_accounts: 8,
+    });
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("s1"), status("s2")],
+        Some("s2".to_owned()),
+        1_000,
+        false,
+    );
+    sdk.apply_timeline_page(
+        Timeline::Home,
+        None,
+        vec![status("s3")],
+        Some("s3".to_owned()),
+        2_000,
+        false,
+    );
+    let (statuses, cursor) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s3", "s1", "s2"],
+        "every stored timeline id must resolve to a status entity"
+    );
+    assert_eq!(cursor.as_deref(), Some("s2"));
+}
+
+#[test]
+fn deleting_a_quoted_or_deep_boosted_status_removes_every_wrapper() {
+    use nodus_state::Timeline;
+    use nodus_state::page::{PageItems, PageKind};
+
+    let sdk = sdk_with();
+    let quoted_inner = status_by("quoted-inner", "author-q");
+    let quoted_wrapper = quoted_status("quoted-wrapper", "quoter", "quoted-inner", "author-q");
+
+    let deep_inner = status_by("deep-inner", "author-d");
+    let mut deep_middle = status_by("deep-middle", "middle-d");
+    deep_middle.reblog = Some(Box::new(deep_inner.clone()));
+    let mut deep_outer = status_by("deep-outer", "outer-d");
+    deep_outer.reblog = Some(Box::new(deep_middle));
+    let keep = status("keep");
+
+    sdk.adopt_page(
+        Timeline::Home,
+        None,
+        vec![
+            quoted_wrapper.clone(),
+            quoted_inner.clone(),
+            deep_outer.clone(),
+            deep_inner.clone(),
+            keep.clone(),
+        ],
+        None,
+    );
+    sdk.adopt_items(
+        PageKind::Bookmarks,
+        PageItems::Statuses(vec![quoted_wrapper, deep_outer, keep.clone()]),
+        None,
+    );
+
+    let frame = serde_json::json!({"event": "delete", "payload": "quoted-inner"}).to_string();
+    assert!(sdk.apply_frame(&frame));
+    assert!(sdk.read_status("quoted-wrapper").is_none());
+    assert!(sdk.read_status("quoted-inner").is_none());
+    assert!(sdk.read_status("deep-outer").is_some());
+    if let Some(PageItems::Statuses(items)) =
+        sdk.page(&PageKind::Bookmarks).map(|entry| entry.items)
+    {
+        assert_eq!(
+            items.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["deep-outer", "keep"]
+        );
+    } else {
+        panic!("expected bookmarks statuses");
+    }
+
+    let frame = serde_json::json!({"event": "delete", "payload": "deep-inner"}).to_string();
+    assert!(sdk.apply_frame(&frame));
+    assert!(sdk.read_status("deep-outer").is_none());
+    assert!(sdk.read_status("deep-inner").is_none());
+    let (home, _) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        home.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        vec!["keep"]
+    );
+    if let Some(PageItems::Statuses(items)) =
+        sdk.page(&PageKind::Bookmarks).map(|entry| entry.items)
+    {
+        assert_eq!(
+            items.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["keep"]
+        );
+    } else {
+        panic!("expected bookmarks statuses");
+    }
+}
+
+#[test]
+fn capability_load_propagates_unauthorized_and_rate_limited_but_falls_back_for_missing_or_offline()
+{
+    use nodus_protocol::{
+        Capabilities, Error, HttpRequest, HttpResponse, Instance, NodusInstance, Transport,
+    };
+
+    #[derive(Clone)]
+    enum ProbeTransport {
+        Status {
+            status: u16,
+            retry_after_s: Option<u32>,
+        },
+        Offline,
+    }
+
+    impl Transport for ProbeTransport {
+        fn send(
+            &self,
+            _request: HttpRequest,
+        ) -> impl core::future::Future<Output = nodus_protocol::Result<HttpResponse>> {
+            match self {
+                Self::Status {
+                    status,
+                    retry_after_s,
+                } => core::future::ready(Ok(HttpResponse {
+                    status: *status,
+                    retry_after_s: *retry_after_s,
+                    link: None,
+                    backfill_pending: false,
+                    body: Vec::new(),
+                })),
+                Self::Offline => core::future::ready(Err(Error::Transport("offline".to_owned()))),
+            }
+        }
+    }
+
+    fn sdk_for(
+        transport: ProbeTransport,
+    ) -> Sdk<NodusInstance<ProbeTransport>, MemoryPersistence, FixedClock> {
+        let instance = Instance::parse("https://nodus.example").expect("instance");
+        Sdk::new(
+            NodusInstance::with_transport(&instance, "token", transport),
+            MemoryPersistence::new(),
+            FixedClock::at(1_000),
+        )
+    }
+
+    let unauthorized = sdk_for(ProbeTransport::Status {
+        status: 401,
+        retry_after_s: None,
+    });
+    let result = block_on(unauthorized.load_capabilities_with_fallback(Capabilities::misskey()));
+    assert!(
+        matches!(
+            result,
+            Err(crate::error::SdkError::Instance(
+                nodus_protocol::Error::Unauthorized
+            ))
+        ),
+        "401 must not be masked as a Mastodon baseline"
+    );
+    assert_eq!(
+        unauthorized.state().capabilities.get(),
+        Capabilities::mastodon(),
+        "a rejected capability load must not overwrite held capabilities"
+    );
+
+    let limited = sdk_for(ProbeTransport::Status {
+        status: 429,
+        retry_after_s: Some(7),
+    });
+    let result = block_on(limited.load_capabilities_with_fallback(Capabilities::misskey()));
+    assert!(
+        matches!(
+            result,
+            Err(crate::error::SdkError::Instance(
+                nodus_protocol::Error::RateLimited { retry_after_s: 7 }
+            ))
+        ),
+        "429 must propagate its retry delay"
+    );
+
+    let missing = sdk_for(ProbeTransport::Status {
+        status: 404,
+        retry_after_s: None,
+    });
+    assert_eq!(
+        block_on(missing.load_capabilities_with_fallback(Capabilities::misskey()))
+            .expect("404 falls back"),
+        Capabilities::misskey()
+    );
+    assert_eq!(missing.state().capabilities.get(), Capabilities::misskey());
+
+    let offline = sdk_for(ProbeTransport::Offline);
+    assert_eq!(
+        block_on(offline.load_capabilities_with_fallback(Capabilities::misskey()))
+            .expect("network errors fall back"),
+        Capabilities::misskey()
+    );
+    assert_eq!(offline.state().capabilities.get(), Capabilities::misskey());
+}
+
+#[test]
+fn live_status_updates_preserve_sparse_viewer_state_but_authoritative_edits_clear_structure() {
+    let sdk = sdk_with();
+    let rich: Status = serde_json::from_value(serde_json::json!({
+        "id": "s-rich",
+        "created_at": "2026-11-07T00:00:00.000Z",
+        "content": "<p>rich body</p>",
+        "visibility": "public",
+        "favourites_count": 5,
+        "favourited": true,
+        "bookmarked": true,
+        "viewer_reaction": "🔥",
+        "media_attachments": [{"id": "m1", "url": "https://remote.test/m1.png", "type": "image"}],
+        "tags": [{"name": "rust", "url": "https://remote.test/tags/rust"}],
+        "poll": {"id": "p1", "options": [{"title": "A", "votes_count": 1}]},
+        "card": {"url": "https://remote.test/card", "title": "Card"},
+        "quote": {
+            "id": "s-quote",
+            "created_at": "2026-11-07T00:00:00.000Z",
+            "content": "<p>quoted</p>",
+            "visibility": "public",
+            "account": {"id": "quoted-author", "acct": "quoted@remote.test", "display_name": "Quoted"}
+        },
+        "account": {"id": "author", "acct": "author@remote.test", "display_name": "Author"}
+    }))
+    .expect("rich status");
+    sdk.apply_statuses(vec![rich]);
+
+    let sparse: Status = serde_json::from_value(serde_json::json!({
+        "id": "s-rich",
+        "created_at": "2026-11-07T00:00:00.000Z",
+        "content": "<p></p>",
+        "visibility": "public",
+        "account": {"id": "author", "acct": "author@remote.test", "display_name": "Author"}
+    }))
+    .expect("sparse status");
+    sdk.apply_statuses(vec![sparse]);
+    let held = sdk.read_status("s-rich").expect("status");
+    assert!(held.favourited && held.bookmarked);
+    assert_eq!(held.favourites_count, 5);
+    assert_eq!(held.viewer_reaction.as_deref(), Some("🔥"));
+    assert_eq!(held.media_attachments.len(), 1);
+    assert_eq!(held.tags.len(), 1);
+    assert!(held.poll.is_some());
+    assert!(held.card.is_some());
+    assert!(held.quote.is_some());
+
+    let edited: Status = serde_json::from_value(serde_json::json!({
+        "id": "s-rich",
+        "created_at": "2026-11-07T00:00:00.000Z",
+        "content": "<p>edited body</p>",
+        "visibility": "public",
+        "edited_at": "2026-11-07T03:00:00.000Z",
+        "account": {"id": "author", "acct": "author@remote.test", "display_name": "Author"}
+    }))
+    .expect("edited status");
+    sdk.apply_statuses(vec![edited]);
+    let edited_held = sdk.read_status("s-rich").expect("edited status");
+    assert_eq!(edited_held.content, "<p>edited body</p>");
+    assert_eq!(edited_held.media_attachments.len(), 0);
+    assert_eq!(edited_held.tags.len(), 0);
+    assert!(edited_held.poll.is_none());
+    assert!(edited_held.card.is_none());
+    assert!(edited_held.quote.is_none());
+}
+
+#[test]
+fn restore_home_timeline_prunes_cached_ids_without_status_entities() {
+    use nodus_persist::{CacheKey, Persistence};
+    use nodus_state::{Timeline, TimelinePage};
+
+    let cache = MemoryPersistence::new();
+    let cached_page = TimelinePage {
+        status_ids: vec!["cached".to_owned(), "missing".to_owned()],
+        max_id: Some("missing".to_owned()),
+        gaps: Vec::new(),
+        fetched_at: Some(1_000),
+    };
+    block_on(
+        cache.store(
+            &CacheKey::Statuses {
+                host: "remote.test".to_owned(),
+                account_id: "self-1".to_owned(),
+            },
+            serde_json::to_vec(&[rich_status(
+                "cached",
+                "account-cached",
+                "https://remote.test/media/cached.png",
+                "<p>cached</p>",
+            )])
+            .expect("serialize statuses"),
+        ),
+    )
+    .expect("store statuses");
+    block_on(cache.store(
+        &CacheKey::Timeline {
+            host: "remote.test".to_owned(),
+            account_id: "self-1".to_owned(),
+            which: Timeline::Home,
+            tag: None,
+        },
+        serde_json::to_vec(&cached_page).expect("serialize page"),
+    ))
+    .expect("store page");
+
+    let sdk = Sdk::new(Pages::of(Vec::new()), cache, FixedClock::at(5_000));
+    sdk.adopt_session(signed_in_session());
+    block_on(sdk.restore_home_timeline("remote.test"));
+    let (statuses, _) = sdk.read_timeline(&TimelineRequest::Home);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cached"],
+        "cached ids without a status entity cannot leave a hole in the timeline"
+    );
+}
+
+#[test]
+fn page_fetch_error_sets_error_pagination_state_for_retry() {
+    use nodus_state::PaginationState;
+    use nodus_state::page::PageKind;
+
+    let mut instance = RichInstance::default();
+    let slot: GateSlot<Result<Page<Notification>, Unavailable>> = pending_slot();
+    instance
+        .notification_gates
+        .get_mut()
+        .push_back(slot.clone());
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+    sdk.adopt_session(session_on("remote.test", "acct-a"));
+
+    let mut loading = core::pin::pin!(sdk.ensure_page(PageKind::Notifications, None, 10, 0));
+    poll_pending(loading.as_mut());
+    *slot.borrow_mut() = Some(Err(Unavailable));
+    assert!(poll_ready(loading.as_mut()).is_err());
+    let state = sdk.pagination_state(&PageKind::Notifications);
+    assert!(
+        matches!(state, PaginationState::Error(_)),
+        "a failed page must leave Error, not LoadingFirstPage"
     );
 }

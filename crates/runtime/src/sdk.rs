@@ -61,6 +61,36 @@ impl Drive {
     }
 }
 
+/// Classifies instance errors during capability negotiation.
+///
+/// A server without `/api/v1/meta` answers 404 or fails at the transport layer, and
+/// that is the compatibility floor's cue to use the protocol baseline. Rejected tokens
+/// and rate limits are different: masking them as "plain Mastodon" hides auth expiry
+/// and retry timing from the caller.
+pub trait CapabilityFailure {
+    /// Whether this error must propagate instead of falling back to a baseline.
+    fn should_propagate(&self) -> bool {
+        false
+    }
+}
+
+impl CapabilityFailure for nodus_client_core::Error {
+    fn should_propagate(&self) -> bool {
+        match self {
+            Self::Unauthorized | Self::RateLimited { .. } => true,
+            Self::Status { status, .. } => matches!(status, 401 | 403 | 429),
+            Self::Decode(_)
+            | Self::Transport(_)
+            | Self::Unsupported(_)
+            | Self::PreferenceRefused(_)
+            | Self::MigrationRefused(_)
+            | Self::UnsupportedCapability { .. } => false,
+        }
+    }
+}
+
+impl CapabilityFailure for crate::shell::Unavailable {}
+
 /// Client-side state machine.
 ///
 /// Generic over its three ports so the same logic runs in the browser, in native
@@ -90,8 +120,8 @@ pub struct Sdk<I, P, C> {
     status_stamps: RefCell<HashMap<String, i64>>,
     /// Freshness stamps for applied accounts, when the source carried one.
     account_stamps: RefCell<HashMap<String, i64>>,
-    in_flight_pages: RefCell<HashSet<(PageKind, Option<String>)>>,
-    in_flight_timelines: RefCell<HashSet<(TimelineKey, Option<String>)>>,
+    in_flight_pages: RefCell<HashSet<(u64, PageKind, Option<String>)>>,
+    in_flight_timelines: RefCell<HashSet<(u64, TimelineKey, Option<String>)>>,
     /// Page kinds whose last server answer said remote backfill is still pending.
     backfill_pending_pages: RefCell<HashSet<PageKind>>,
     /// Accounts blocked in this session; incoming statuses referencing them stay out.
@@ -304,7 +334,9 @@ where
                 .is_some_and(|held| !held.status_ids.is_empty())
         });
         self.state.batch(|| {
-            self.apply_statuses_inner(statuses, Freshness::Live, Some(fetched_at));
+            // Store the page before applying entities so its ids are pinned while
+            // cache eviction runs; otherwise a small cache could evict a status the
+            // just-stored timeline still references.
             if append {
                 self.dispatch(Command::TimelineLoaded {
                     which,
@@ -326,6 +358,7 @@ where
                     append: false,
                 });
             }
+            self.apply_statuses_inner(statuses, Freshness::Live, Some(fetched_at));
         });
         page
     }
@@ -335,6 +368,16 @@ where
         accounts: Vec<Account>,
         freshness: Freshness,
         source_at: Option<i64>,
+    ) {
+        self.apply_accounts_inner_pinned(accounts, freshness, source_at, None);
+    }
+
+    fn apply_accounts_inner_pinned(
+        &self,
+        accounts: Vec<Account>,
+        freshness: Freshness,
+        source_at: Option<i64>,
+        extra_pinned: Option<&HashSet<String>>,
     ) {
         if accounts.is_empty() {
             return;
@@ -367,7 +410,7 @@ where
                     }
                 });
             }
-            self.evict_caches();
+            self.evict_caches_with_account_pins(extra_pinned);
         });
     }
 
@@ -387,7 +430,14 @@ where
                 push_status_accounts_bounded(status, &mut accounts, 0);
             }
             if !accounts.is_empty() {
-                self.apply_accounts_inner(accounts, freshness, source_at);
+                let account_ids: HashSet<String> =
+                    accounts.iter().map(|account| account.id.clone()).collect();
+                self.apply_accounts_inner_pinned(
+                    accounts,
+                    freshness,
+                    source_at,
+                    Some(&account_ids),
+                );
             }
             {
                 let mut lru = self.status_lru.borrow_mut();
@@ -475,8 +525,12 @@ where
         created
     }
 
-    #[allow(clippy::too_many_lines)]
     fn evict_caches(&self) {
+        self.evict_caches_with_account_pins(None);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evict_caches_with_account_pins(&self, extra_account_pins: Option<&HashSet<String>>) {
         let limits = self.cache_limits;
         let evicted_pages = self.state.pages.with(|pages| {
             if pages.len() <= limits.max_pages {
@@ -492,6 +546,12 @@ where
                 let mut lru = self.page_lru.borrow_mut();
                 for key in &evicted_pages {
                     lru.remove(key);
+                }
+            }
+            {
+                let mut backfill = self.backfill_pending_pages.borrow_mut();
+                for key in &evicted_pages {
+                    backfill.remove(key);
                 }
             }
             self.state.pages.update(|pages| {
@@ -513,20 +573,17 @@ where
                     set.extend(page.status_ids.iter().cloned());
                 }
             });
+            let top_level: Vec<String> = set.iter().cloned().collect();
+            self.state.statuses.with(|statuses| {
+                for id in top_level {
+                    if let Some(status) = statuses.get(&id) {
+                        collect_status_ids(status, &mut set, 0);
+                    }
+                }
+            });
             self.state.pages.with(|pages| {
                 for entry in pages.values() {
-                    match &entry.items {
-                        PageItems::Statuses(list) => {
-                            set.extend(list.iter().map(|s| s.id.clone()));
-                        }
-                        PageItems::Notifications(list) => {
-                            set.extend(
-                                list.iter()
-                                    .filter_map(|n| n.status.as_ref().map(|s| s.id.clone())),
-                            );
-                        }
-                        _ => {}
-                    }
+                    collect_page_status_ids(&entry.items, &mut set);
                 }
             });
             set
@@ -547,11 +604,18 @@ where
                     lru.remove(id);
                 }
             }
+            {
+                let mut stamps = self.status_stamps.borrow_mut();
+                for id in &evicted_statuses {
+                    stamps.remove(id);
+                }
+            }
             self.state.statuses.update(|statuses| {
                 for id in &evicted_statuses {
                     statuses.remove(id);
                 }
             });
+            self.prune_dangling_timeline_ids();
         }
 
         let pinned_accounts: HashSet<String> = {
@@ -563,19 +627,17 @@ where
             });
             self.state.statuses.with(|statuses| {
                 for status in statuses.values() {
-                    set.insert(status.account.id.clone());
-                    if let Some(reblog) = &status.reblog {
-                        set.insert(reblog.account.id.clone());
-                    }
+                    collect_status_account_ids(status, &mut set, 0);
                 }
             });
             self.state.pages.with(|pages| {
                 for entry in pages.values() {
-                    if let PageItems::Accounts(list) = &entry.items {
-                        set.extend(list.iter().map(|a| a.id.clone()));
-                    }
+                    collect_page_account_ids(&entry.items, &mut set);
                 }
             });
+            if let Some(extra) = extra_account_pins {
+                set.extend(extra.iter().cloned());
+            }
             set
         };
         let evicted_accounts = self.state.accounts.with(|accounts| {
@@ -594,12 +656,31 @@ where
                     lru.remove(id);
                 }
             }
+            {
+                let mut stamps = self.account_stamps.borrow_mut();
+                for id in &evicted_accounts {
+                    stamps.remove(id);
+                }
+            }
             self.state.accounts.update(|accounts| {
                 for id in &evicted_accounts {
                     accounts.remove(id);
                 }
             });
         }
+    }
+
+    /// Drops timeline ids whose status entity was evicted so pages never hold holes.
+    fn prune_dangling_timeline_ids(&self) {
+        let available: HashSet<String> = self
+            .state
+            .statuses
+            .with(|statuses| statuses.keys().cloned().collect());
+        self.state.timelines.update(|timelines| {
+            for page in timelines.values_mut() {
+                page.status_ids.retain(|id| available.contains(id));
+            }
+        });
     }
 
     /// Applies a pure state change and notifies subscribers.
@@ -757,17 +838,24 @@ where
     /// would leave the deleted post's content visible on a timeline that held it only
     /// as a boost.
     fn remove_status(&self, id: &str) {
-        let mut removed = vec![id.to_owned()];
+        let removed: HashSet<String> = self.state.statuses.with(|held| {
+            let mut removed = HashSet::from([id.to_owned()]);
+            loop {
+                let mut changed = false;
+                for (held_id, status) in held {
+                    if !removed.contains(held_id) && references_any_status(status, &removed, 0) {
+                        removed.insert(held_id.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            removed
+        });
         self.state.statuses.update(|held| {
-            held.retain(|held_id, status| {
-                if !references_status(status, id) {
-                    return true;
-                }
-                if held_id.as_str() != id {
-                    removed.push(held_id.clone());
-                }
-                false
-            });
+            held.retain(|held_id, _| !removed.contains(held_id));
         });
         self.state.timelines.update(|pages| {
             for page in pages.values_mut() {
@@ -776,9 +864,21 @@ where
         });
         self.state.pages.update(|pages| {
             for entry in pages.values_mut() {
-                entry.remove_status(id);
+                entry.remove_statuses_where(|status| references_any_status(status, &removed, 0));
             }
         });
+        {
+            let mut lru = self.status_lru.borrow_mut();
+            for id in &removed {
+                lru.remove(id);
+            }
+        }
+        {
+            let mut stamps = self.status_stamps.borrow_mut();
+            for id in &removed {
+                stamps.remove(id);
+            }
+        }
     }
 
     /// Removes every status authored by a blocked account, plus any boost or quote
@@ -854,6 +954,7 @@ where
         self.blocked_accounts.borrow_mut().clear();
         self.in_flight_pages.borrow_mut().clear();
         self.in_flight_timelines.borrow_mut().clear();
+        self.backfill_pending_pages.borrow_mut().clear();
         self.flushing_send_queue.set(false);
         self.state.timelines.set(std::collections::HashMap::new());
         self.state.statuses.set(std::collections::HashMap::new());
@@ -934,8 +1035,8 @@ where
                     Freshness::Live
                 };
                 self.state.batch(|| {
+                    self.store_page(kind, items.clone(), cursor, append, fetched_at);
                     self.absorb_with(&items, freshness, Some(fetched_at));
-                    self.store_page(kind, items, cursor, append, fetched_at);
                 });
             }
 
@@ -1125,9 +1226,168 @@ fn push_status_accounts_bounded(status: &Status, accounts: &mut Vec<Account>, de
     }
 }
 
-/// Whether `status` is `id` or a boost wrapper around `id`.
+/// Whether `status` is `id` or embeds `id` through a boost or quote chain.
 fn references_status(status: &Status, id: &str) -> bool {
-    status.id == id || status.reblog.as_ref().is_some_and(|inner| inner.id == id)
+    if status.id == id {
+        return true;
+    }
+    references_status_depth(status, id, 0)
+}
+
+fn references_status_depth(status: &Status, id: &str, depth: u8) -> bool {
+    if depth >= MAX_ACCOUNT_STATUS_DEPTH {
+        return false;
+    }
+    let next = depth + 1;
+    status
+        .reblog
+        .as_deref()
+        .is_some_and(|inner| inner.id == id || references_status_depth(inner, id, next))
+        || status
+            .quote
+            .as_deref()
+            .is_some_and(|inner| inner.id == id || references_status_depth(inner, id, next))
+}
+
+/// Whether `status` is one of `removed`, or embeds one through boost/quote chains.
+fn references_any_status(status: &Status, removed: &HashSet<String>, depth: u8) -> bool {
+    if removed.contains(&status.id) {
+        return true;
+    }
+    if depth >= MAX_ACCOUNT_STATUS_DEPTH {
+        return false;
+    }
+    let next = depth + 1;
+    status
+        .reblog
+        .as_deref()
+        .is_some_and(|inner| references_any_status(inner, removed, next))
+        || status
+            .quote
+            .as_deref()
+            .is_some_and(|inner| references_any_status(inner, removed, next))
+}
+
+/// Collects every status id embedded in a page, including nested boost/quote posts.
+fn collect_page_status_ids(items: &PageItems, out: &mut HashSet<String>) {
+    match items {
+        PageItems::Statuses(list) => {
+            for status in list {
+                collect_status_ids(status, out, 0);
+            }
+        }
+        PageItems::Notifications(list) => {
+            for note in list {
+                if let Some(status) = &note.status {
+                    collect_status_ids(status, out, 0);
+                }
+            }
+        }
+        PageItems::Conversations(list) => {
+            for conversation in list {
+                if let Some(status) = &conversation.last_status {
+                    collect_status_ids(status, out, 0);
+                }
+            }
+        }
+        PageItems::Search(results) => {
+            for status in &results.statuses {
+                collect_status_ids(status, out, 0);
+            }
+        }
+        PageItems::Empty
+        | PageItems::Accounts(_)
+        | PageItems::Scheduled(_)
+        | PageItems::Filters(_)
+        | PageItems::FeaturedTags(_) => {}
+    }
+}
+
+fn collect_status_ids(status: &Status, out: &mut HashSet<String>, depth: u8) {
+    out.insert(status.id.clone());
+    if depth >= MAX_ACCOUNT_STATUS_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    if let Some(reblog) = &status.reblog {
+        collect_status_ids(reblog, out, next);
+    }
+    if let Some(quote) = &status.quote {
+        collect_status_ids(quote, out, next);
+    }
+}
+
+/// Collects every account id a page displays, including authors of embedded posts.
+fn collect_page_account_ids(items: &PageItems, out: &mut HashSet<String>) {
+    match items {
+        PageItems::Accounts(list) => {
+            out.extend(list.iter().map(|account| account.id.clone()));
+        }
+        PageItems::Statuses(list) => {
+            for status in list {
+                collect_status_account_ids(status, out, 0);
+            }
+        }
+        PageItems::Notifications(list) => {
+            for note in list {
+                out.insert(note.account.id.clone());
+                if let Some(status) = &note.status {
+                    collect_status_account_ids(status, out, 0);
+                }
+            }
+        }
+        PageItems::Conversations(list) => {
+            for conversation in list {
+                out.extend(
+                    conversation
+                        .accounts
+                        .iter()
+                        .map(|account| account.id.clone()),
+                );
+                if let Some(status) = &conversation.last_status {
+                    collect_status_account_ids(status, out, 0);
+                }
+            }
+        }
+        PageItems::Search(results) => {
+            out.extend(results.accounts.iter().map(|account| account.id.clone()));
+            for status in &results.statuses {
+                collect_status_account_ids(status, out, 0);
+            }
+        }
+        PageItems::Empty
+        | PageItems::Scheduled(_)
+        | PageItems::Filters(_)
+        | PageItems::FeaturedTags(_) => {}
+    }
+}
+
+/// Last item id of a page, used as a fallback continuation cursor while backfill is pending.
+fn page_items_last_id(items: &PageItems) -> Option<String> {
+    match items {
+        PageItems::Statuses(list) => list.last().map(|item| item.id.clone()),
+        PageItems::Notifications(list) => list.last().map(|item| item.id.clone()),
+        PageItems::Accounts(list) => list.last().map(|item| item.id.clone()),
+        PageItems::Conversations(list) => list.last().map(|item| item.id.clone()),
+        PageItems::Scheduled(list) => list.last().map(|item| item.id.clone()),
+        PageItems::Filters(list) => list.last().map(|item| item.id.clone()),
+        PageItems::FeaturedTags(list) => list.last().map(|item| item.id.clone()),
+        PageItems::Empty | PageItems::Search(_) => None,
+    }
+}
+
+fn collect_status_account_ids(status: &Status, out: &mut HashSet<String>, depth: u8) {
+    out.insert(status.account.id.clone());
+    if depth >= MAX_ACCOUNT_STATUS_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    if let Some(reblog) = &status.reblog {
+        collect_status_account_ids(reblog, out, next);
+    }
+    if let Some(quote) = &status.quote {
+        collect_status_account_ids(quote, out, next);
+    }
 }
 
 /// Whether `status` is authored by or embeds an account blocked this session.
@@ -1757,8 +2017,8 @@ where
         ttl_ms: i64,
     ) -> Result<Option<(Vec<Status>, TimelinePage)>, SdkError<I::Error>> {
         struct TimelineFlightGuard<'a> {
-            set: &'a RefCell<HashSet<(TimelineKey, Option<String>)>>,
-            key: (TimelineKey, Option<String>),
+            set: &'a RefCell<HashSet<(u64, TimelineKey, Option<String>)>>,
+            key: (u64, TimelineKey, Option<String>),
         }
         impl Drop for TimelineFlightGuard<'_> {
             fn drop(&mut self) {
@@ -1785,7 +2045,8 @@ where
                 return Ok(None);
             }
         }
-        let flight_key = (request.key(), cursor.map(ToOwned::to_owned));
+        let epoch = self.session_epoch.get();
+        let flight_key = (epoch, request.key(), cursor.map(ToOwned::to_owned));
         if !self
             .in_flight_timelines
             .borrow_mut()
@@ -1797,7 +2058,6 @@ where
             set: &self.in_flight_timelines,
             key: flight_key,
         };
-        let epoch = self.session_epoch.get();
         let (statuses, mut page) = self.fetch_timeline_page_raw(request, cursor, limit).await?;
         if self.session_epoch.get() != epoch {
             return Ok(None);
@@ -1853,29 +2113,47 @@ where
     /// Reads what this server can do and records it.
     ///
     /// Called once per session, before the first screen that could use an extension.
-    /// A server that answers nothing usable records the Mastodon surface, so every
-    /// call site has an answer instead of an `Option` it must branch on — and that
-    /// includes a server that answers with an error, because a plain Mastodon instance
-    /// has no `/api/v1/meta` and is still a server this client can read.
-    pub async fn load_capabilities(&self) -> Capabilities {
-        self.load_capabilities_with_fallback(Capabilities::mastodon())
+    /// A missing endpoint or offline server records the Mastodon surface, so every
+    /// call site has an answer instead of an `Option` it must branch on. Rejected
+    /// tokens and rate limits are not recorded as a fallback; use
+    /// [`Self::load_capabilities_with_fallback`] to observe those errors.
+    pub async fn load_capabilities(&self) -> Capabilities
+    where
+        I::Error: CapabilityFailure,
+    {
+        match self
+            .load_capabilities_with_fallback(Capabilities::mastodon())
             .await
+        {
+            Ok(capabilities) => capabilities,
+            Err(_) => self.state.capabilities.get(),
+        }
     }
 
     /// Loads `/api/v1/meta` capabilities, falling back to `fallback` (e.g.
     /// [`Capabilities::mastodon()`] or [`Capabilities::misskey()`]) when the peer
-    /// does not serve Nodus's meta endpoint.
-    pub async fn load_capabilities_with_fallback(&self, fallback: Capabilities) -> Capabilities {
+    /// does not serve Nodus's meta endpoint or the network is unavailable.
+    ///
+    /// Auth failures and rate limits are returned as errors instead of being recorded
+    /// as a Mastodon baseline, so callers can sign out or honour the retry delay.
+    pub async fn load_capabilities_with_fallback(
+        &self,
+        fallback: Capabilities,
+    ) -> Result<Capabilities, SdkError<I::Error>>
+    where
+        I::Error: CapabilityFailure,
+    {
         let epoch = self.session_epoch.get();
         let capabilities = match self.instance.meta().await {
             Ok(Some(meta)) => Capabilities::from_parts(meta.contract, &meta.features),
-            _ => fallback,
+            Err(error) if error.should_propagate() => return Err(SdkError::Instance(error)),
+            Ok(None) | Err(_) => fallback,
         };
         if self.session_epoch.get() != epoch {
-            return capabilities;
+            return Ok(capabilities);
         }
         self.dispatch(Command::CapabilitiesLoaded(capabilities.clone()));
-        capabilities
+        Ok(capabilities)
     }
 
     /// The signed-in account's id, when there is a session.
@@ -1968,12 +2246,19 @@ where
         if self.session_epoch.get() != epoch {
             return;
         }
-        let Some(page) = cached_page else {
+        let Some(mut page) = cached_page else {
             return;
         };
         if self.home_timeline_blocks_restore(cached_at) {
             return;
         }
+        // A large cached status set may have been capped during restore; keep only ids
+        // whose status entity actually survived so the timeline never renders holes.
+        let available: HashSet<String> = self
+            .state
+            .statuses
+            .with(|held| held.keys().cloned().collect());
+        page.status_ids.retain(|id| available.contains(id));
         self.dispatch(Command::TimelineLoaded {
             which: Timeline::Home,
             tag: None,
@@ -2076,6 +2361,21 @@ where
             .await
     }
 
+    /// Updates a page's paginator only while this request still owns its loading slot.
+    fn settle_pagination(
+        &self,
+        kind: &PageKind,
+        expected: &PaginationState,
+        next: PaginationState,
+    ) {
+        if self.pagination_state(kind) == *expected {
+            self.dispatch(Command::PaginationChanged {
+                kind: kind.clone(),
+                state: next,
+            });
+        }
+    }
+
     /// Loads a page unless the one held answers the question.
     ///
     /// Returns whether the page was applied. An older page is only *appended* when the
@@ -2094,10 +2394,14 @@ where
         if state.is_loading() || matches!(state, PaginationState::HitEnd) {
             return Ok(false);
         }
-        let cursor = self.page(&kind).and_then(|entry| entry.cursor);
-        if cursor.is_none() && self.page(&kind).is_some() {
-            if self.backfill_pending_pages.borrow().contains(&kind) {
-                return Ok(false);
+        let held = self.page(&kind);
+        let cursor = held.as_ref().and_then(|entry| entry.cursor.clone());
+        if cursor.is_none() && held.is_some() {
+            let backfill_pending = self.backfill_pending_pages.borrow().contains(&kind);
+            if backfill_pending {
+                // A first page whose remote backfill is still pending has no cursor
+                // yet; re-ask for the first page instead of latching forever.
+                return self.ensure_page(kind, None, limit, 0).await;
             }
             self.dispatch(Command::PaginationChanged {
                 kind,
@@ -2116,8 +2420,8 @@ where
         ttl_ms: i64,
     ) -> Result<bool, SdkError<<I as InstanceApi>::Error>> {
         struct FlightGuard<'a> {
-            set: &'a RefCell<HashSet<(PageKind, Option<String>)>>,
-            key: (PageKind, Option<String>),
+            set: &'a RefCell<HashSet<(u64, PageKind, Option<String>)>>,
+            key: (u64, PageKind, Option<String>),
         }
         impl Drop for FlightGuard<'_> {
             fn drop(&mut self) {
@@ -2134,7 +2438,8 @@ where
             return Ok(false);
         }
 
-        let flight_key = (kind.clone(), cursor.map(ToOwned::to_owned));
+        let epoch = self.session_epoch.get();
+        let flight_key = (epoch, kind.clone(), cursor.map(ToOwned::to_owned));
         if !self.in_flight_pages.borrow_mut().insert(flight_key.clone()) {
             return Ok(false);
         }
@@ -2143,34 +2448,36 @@ where
             key: flight_key,
         };
 
+        let loading_state = if cursor.is_some() {
+            PaginationState::LoadingMore
+        } else {
+            PaginationState::LoadingFirstPage
+        };
         self.dispatch(Command::PaginationChanged {
             kind: kind.clone(),
-            state: if cursor.is_some() {
-                PaginationState::LoadingMore
-            } else {
-                PaginationState::LoadingFirstPage
-            },
+            state: loading_state.clone(),
         });
 
         let params = match cursor {
             Some(cursor) => PageParams::after(cursor, limit),
             None => PageParams::first(limit),
         };
-        let epoch = self.session_epoch.get();
         let previous_cursor = self.page(&kind).and_then(|entry| entry.cursor);
         let (items, next, backfill_pending) = match self.fetch_page_items(&kind, params).await {
             Ok(answer) => answer,
             Err(error) => {
                 if self.session_epoch.get() == epoch {
-                    self.dispatch(Command::PaginationChanged {
-                        kind,
-                        state: PaginationState::Error(error.to_string()),
-                    });
+                    self.settle_pagination(
+                        &kind,
+                        &loading_state,
+                        PaginationState::Error(error.to_string()),
+                    );
                 }
                 return Err(error);
             }
         };
         if self.session_epoch.get() != epoch {
+            // A session change already cleared or replaced page state; never touch it.
             return Ok(false);
         }
         let continued = match (self.page(&kind), cursor) {
@@ -2178,12 +2485,16 @@ where
             _ => false,
         };
         if cursor.is_some() && !continued {
+            self.settle_pagination(&kind, &loading_state, PaginationState::Idle);
             return Ok(false);
         }
-        // Pending backfill is not the end: preserve the asking/held cursor and leave the
-        // paginator retryable instead of permanently HitEnd.
+        // Pending backfill is not the end: preserve the asking/held cursor (or derive a
+        // first continuation from the last item) and leave the paginator retryable.
         let next = if backfill_pending && next.is_none() {
-            cursor.map(ToOwned::to_owned).or(previous_cursor)
+            cursor
+                .map(ToOwned::to_owned)
+                .or(previous_cursor)
+                .or_else(|| page_items_last_id(&items))
         } else {
             next
         };

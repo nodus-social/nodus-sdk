@@ -627,6 +627,7 @@ dependencies = [
  "js-sys",
  "nodus-client-core",
  "nodus-protocol",
+ "nodus-shared",
  "serde",
  "serde_json",
  "url",

@@ -14,8 +14,17 @@ repository.workspace = true
 default = ["mastodon", "misskey"]
 misskey = ["dep:nodus-misskey"]
 mastodon = ["dep:nodus-mastodon"]
-native = ["dep:reqwest", "nodus-protocol/native"]
-wasm = ["nodus-protocol/wasm"]
+native = [
+    "dep:reqwest",
+    "nodus-protocol/native",
+    "nodus-mastodon?/native",
+    "nodus-misskey?/native",
+]
+wasm = [
+    "nodus-protocol/wasm",
+    "nodus-mastodon?/wasm",
+    "nodus-misskey?/wasm",
+]
 
 [dependencies]
 nodus-client-core = { workspace = true }

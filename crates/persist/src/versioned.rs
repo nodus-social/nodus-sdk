@@ -5,11 +5,12 @@
 //! evicted on read instead of crashing deserialization or serving stale shapes.
 
 use core::future::Future;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::PersistenceError;
-use crate::persistence::{CacheKey, Persistence};
+use crate::persistence::{CacheKey, CacheKeyKind, Persistence};
 
 /// Wire envelope persisted around raw cache bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,12 +34,43 @@ impl CacheEnvelope {
     }
 }
 
+/// Schema revision and lifetime applied to one cache key class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// Schema revision that produced the payload.
+    pub schema_version: u16,
+    /// Lifetime in milliseconds; `None` means the entry never expires.
+    pub ttl_ms: Option<i64>,
+}
+
+impl CachePolicy {
+    /// A policy with an explicit schema revision and lifetime.
+    #[must_use]
+    pub const fn new(schema_version: u16, ttl_ms: Option<i64>) -> Self {
+        Self {
+            schema_version,
+            ttl_ms,
+        }
+    }
+
+    /// A policy for durable user data that never expires as a cache.
+    #[must_use]
+    pub const fn durable(schema_version: u16) -> Self {
+        Self::new(schema_version, None)
+    }
+}
+
 /// Wraps any [`Persistence`] implementation with schema-version checks and TTL expiration.
+///
+/// The wrapper's default policy applies to every key unless [`Self::with_key_policy`]
+/// installs a class-specific one. Durable user data such as [`CacheKeyKind::SendQueue`]
+/// and [`CacheKeyKind::Drafts`] should use a durable policy with its own schema revision,
+/// so bumping the cache schema or expiring cheap cached pages never drops user data.
 #[derive(Debug)]
 pub struct VersionedPersistence<P> {
     inner: P,
-    schema_version: u16,
-    default_ttl_ms: Option<i64>,
+    default_policy: CachePolicy,
+    policies: BTreeMap<CacheKeyKind, CachePolicy>,
     now_ms: fn() -> i64,
 }
 
@@ -53,16 +85,32 @@ impl<P> VersionedPersistence<P> {
     ) -> Self {
         Self {
             inner,
-            schema_version,
-            default_ttl_ms,
+            default_policy: CachePolicy::new(schema_version, default_ttl_ms),
+            policies: BTreeMap::new(),
             now_ms,
         }
     }
 
-    /// Configured schema version.
+    /// Assigns a schema/TTL policy to one key class, overriding the default.
+    #[must_use]
+    pub fn with_key_policy(mut self, kind: CacheKeyKind, policy: CachePolicy) -> Self {
+        self.policies.insert(kind, policy);
+        self
+    }
+
+    /// The default schema version configured by [`Self::new`].
     #[must_use]
     pub const fn schema_version(&self) -> u16 {
-        self.schema_version
+        self.default_policy.schema_version
+    }
+
+    /// The policy that applies to `key`.
+    #[must_use]
+    pub fn policy_for(&self, key: &CacheKey) -> CachePolicy {
+        self.policies
+            .get(&key.kind())
+            .copied()
+            .unwrap_or(self.default_policy)
     }
 
     /// Borrows the underlying persistence adapter.
@@ -81,7 +129,9 @@ impl<P: Persistence> Persistence for VersionedPersistence<P> {
             let _ = self.inner.remove(key).await;
             return Ok(None);
         };
-        if envelope.schema_version != self.schema_version || envelope.is_expired((self.now_ms)()) {
+        let policy = self.policy_for(key);
+        if envelope.schema_version != policy.schema_version || envelope.is_expired((self.now_ms)())
+        {
             let _ = self.inner.remove(key).await;
             return Ok(None);
         }
@@ -93,10 +143,11 @@ impl<P: Persistence> Persistence for VersionedPersistence<P> {
         key: &CacheKey,
         value: Vec<u8>,
     ) -> impl Future<Output = Result<(), PersistenceError>> {
+        let policy = self.policy_for(key);
         let envelope = CacheEnvelope {
-            schema_version: self.schema_version,
+            schema_version: policy.schema_version,
             stored_at_ms: (self.now_ms)(),
-            ttl_ms: self.default_ttl_ms,
+            ttl_ms: policy.ttl_ms,
             payload: value,
         };
         let encoded = serde_json::to_vec(&envelope);
@@ -125,9 +176,14 @@ mod tests {
     use crate::persistence::MemoryPersistence;
 
     static TEST_NOW: AtomicI64 = AtomicI64::new(1_000);
+    static POLICY_TEST_NOW: AtomicI64 = AtomicI64::new(1_000);
 
     fn test_clock() -> i64 {
         TEST_NOW.load(Ordering::SeqCst)
+    }
+
+    fn policy_clock() -> i64 {
+        POLICY_TEST_NOW.load(Ordering::SeqCst)
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -138,6 +194,123 @@ mod tests {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("future stalled"),
         }
+    }
+
+    #[derive(Clone)]
+    struct Shared(std::rc::Rc<MemoryPersistence>);
+
+    impl Persistence for Shared {
+        fn load(
+            &self,
+            key: &CacheKey,
+        ) -> impl Future<Output = Result<Option<Vec<u8>>, PersistenceError>> {
+            self.0.load(key)
+        }
+        fn store(
+            &self,
+            key: &CacheKey,
+            value: Vec<u8>,
+        ) -> impl Future<Output = Result<(), PersistenceError>> {
+            self.0.store(key, value)
+        }
+        fn remove(&self, key: &CacheKey) -> impl Future<Output = Result<(), PersistenceError>> {
+            self.0.remove(key)
+        }
+        fn clear(&self) -> impl Future<Output = Result<(), PersistenceError>> {
+            self.0.clear()
+        }
+    }
+
+    #[test]
+    fn per_key_policy_keeps_durable_classes_unexpired_and_independently_versioned() {
+        let queue = CacheKey::SendQueue {
+            host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
+        };
+        let drafts = CacheKey::Drafts {
+            host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
+        };
+        let timeline = CacheKey::Timeline {
+            host: "example.social".to_owned(),
+            account_id: "acct-1".to_owned(),
+            which: nodus_state::Timeline::Home,
+            tag: None,
+        };
+        POLICY_TEST_NOW.store(1_000, Ordering::SeqCst);
+        let raw = std::rc::Rc::new(MemoryPersistence::new());
+        let cache =
+            VersionedPersistence::new(Shared(std::rc::Rc::clone(&raw)), 7, Some(500), policy_clock)
+                .with_key_policy(CacheKeyKind::SendQueue, CachePolicy::durable(1))
+                .with_key_policy(CacheKeyKind::Drafts, CachePolicy::durable(2));
+
+        block_on(async {
+            cache
+                .store(&queue, b"queue".to_vec())
+                .await
+                .expect("store queue");
+            cache
+                .store(&drafts, b"drafts".to_vec())
+                .await
+                .expect("store drafts");
+            cache
+                .store(&timeline, b"cache".to_vec())
+                .await
+                .expect("store timeline");
+
+            POLICY_TEST_NOW.store(10_000, Ordering::SeqCst);
+            assert_eq!(cache.load(&timeline).await.expect("load"), None);
+            assert_eq!(
+                cache.load(&queue).await.expect("load"),
+                Some(b"queue".to_vec()),
+                "the send queue never expires with the cache TTL"
+            );
+            assert_eq!(
+                cache.load(&drafts).await.expect("load"),
+                Some(b"drafts".to_vec()),
+                "drafts never expire with the cache TTL"
+            );
+
+            let queue_envelope: CacheEnvelope = serde_json::from_slice(
+                &raw.load(&queue)
+                    .await
+                    .expect("raw load")
+                    .expect("queue stored"),
+            )
+            .expect("queue envelope");
+            assert_eq!(queue_envelope.schema_version, 1);
+            assert_eq!(queue_envelope.ttl_ms, None);
+
+            let draft_envelope: CacheEnvelope = serde_json::from_slice(
+                &raw.load(&drafts)
+                    .await
+                    .expect("raw load")
+                    .expect("drafts stored"),
+            )
+            .expect("drafts envelope");
+            assert_eq!(draft_envelope.schema_version, 2);
+            assert_eq!(draft_envelope.ttl_ms, None);
+
+            // A cache-schema bump only invalidates cache classes; the durable keys
+            // keep loading under their own schema revisions.
+            let cache_v8 = VersionedPersistence::new(
+                Shared(std::rc::Rc::clone(&raw)),
+                8,
+                Some(500),
+                policy_clock,
+            )
+            .with_key_policy(CacheKeyKind::SendQueue, CachePolicy::durable(1))
+            .with_key_policy(CacheKeyKind::Drafts, CachePolicy::durable(2));
+            assert_eq!(cache_v8.load(&timeline).await.expect("load"), None);
+            assert_eq!(
+                cache_v8.load(&queue).await.expect("load"),
+                Some(b"queue".to_vec())
+            );
+            assert_eq!(
+                cache_v8.load(&drafts).await.expect("load"),
+                Some(b"drafts".to_vec())
+            );
+        });
     }
 
     #[test]

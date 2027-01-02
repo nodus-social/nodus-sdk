@@ -189,8 +189,21 @@ impl<T: Transport> NodusInstance<T> {
     /// A reader who is not signed in reads public pages through this client with an empty
     /// token: sending `Bearer ` with nothing after it is a malformed credential, and an
     /// instance that checks it answers `401` where the same read needs no credential at all.
+    ///
+    /// Every request carries `X-Contract-Version` and `X-Instance-Host`: the first lets a
+    /// server reject a client it no longer accepts, and the second lets it verify a token
+    /// against the instance that issued it without a round trip to the token's own origin.
     fn request(&self, method: Method, url: Url, body: Option<(String, Vec<u8>)>) -> HttpRequest {
-        let mut headers = Vec::new();
+        let mut headers = vec![
+            (
+                crate::CONTRACT_HEADER.to_owned(),
+                nodus_shared::CONTRACT_VERSION.to_owned(),
+            ),
+            (
+                crate::INSTANCE_HEADER.to_owned(),
+                self.base.host_str().unwrap_or_default().to_owned(),
+            ),
+        ];
         if !self.token.expose().is_empty() {
             headers.push((
                 "Authorization".to_owned(),
@@ -327,7 +340,9 @@ impl<T: Transport> NodusInstance<T> {
     ///
     /// Only when no `Link` header is present do we keep the older rule: the last
     /// item's id is the cursor when the page came back full, and a short page has
-    /// no next cursor.
+    /// no next cursor. Without an explicit `limit` we cannot know a page is full,
+    /// so no cursor is fabricated from its last item; callers that page by item id
+    /// must pass a limit or rely on the server's `Link` header.
     pub async fn fetch_page<R: HasId + DeserializeOwned>(
         &self,
         request: HttpRequest,
@@ -339,18 +354,16 @@ impl<T: Transport> NodusInstance<T> {
         let pending = response.backfill_pending;
         let full = params
             .limit
-            .is_none_or(|limit| items.len() >= usize::from(limit));
+            .is_some_and(|limit| items.len() >= usize::from(limit));
+        let item_cursor = full
+            .then(|| items.last().map(|item| item.id().to_owned()))
+            .flatten();
         let fallback = if pending {
             // A pending page without a next link is not the end: keep the cursor that
             // asked for it (or the last item of a full page) so the client can resume.
-            params.max_id.clone().or_else(|| {
-                full.then(|| items.last().map(|item| item.id().to_owned()))
-                    .flatten()
-            })
-        } else if full {
-            items.last().map(|item| item.id().to_owned())
+            params.max_id.clone().or(item_cursor)
         } else {
-            None
+            item_cursor
         };
         let next = match response.link.as_deref() {
             Some(link) => match next_max_id_from_link(link, &base) {
@@ -521,10 +534,13 @@ fn apply_page_params(url: &mut Url, params: &PageParams) {
     }
 }
 
-/// The `max_id` (or `"offset:<n>"`) cursor of a `Link` header's `rel="next"` entry, if any.
+/// The `max_id`, `until_id` (or `"offset:<n>"`) cursor of a `Link` header's `rel="next"` entry.
 ///
-/// A target may be absolute or relative to the request URL. A header without a
-/// `rel="next"` entry is a final page, not a reason to fall back to the last item.
+/// A target may be absolute or relative to the request URL. `until_id` and Misskey's
+/// camelCase `untilId` are older-item cursors too and map onto the same [`PageParams::max_id`]
+/// slot. A header without a `rel="next"` entry is a final page, not a reason to
+/// fall back to the last item; a `rel="next"` target carrying only a cursor this client
+/// cannot express ends the crawl rather than guessing at an unrelated query parameter.
 fn next_max_id_from_link(header: &str, base: &Url) -> Option<String> {
     for (target, params) in link_entries(header) {
         if !rel_contains_next(params) {
@@ -533,10 +549,10 @@ fn next_max_id_from_link(header: &str, base: &Url) -> Option<String> {
         let Ok(url) = base.join(target) else {
             continue;
         };
-        if let Some(max_id) = url
-            .query_pairs()
-            .find_map(|(name, value)| (name == "max_id").then(|| value.into_owned()))
-        {
+        if let Some(max_id) = url.query_pairs().find_map(|(name, value)| {
+            (!value.is_empty() && matches!(name.as_ref(), "max_id" | "until_id" | "untilId"))
+                .then(|| value.into_owned())
+        }) {
             return Some(max_id);
         }
         if let Some(offset) = url.query_pairs().find_map(|(name, value)| {
@@ -617,6 +633,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::{CONTRACT_HEADER, INSTANCE_HEADER};
 
     #[derive(Clone, Default)]
     struct DummyTransport;
@@ -782,31 +799,67 @@ mod tests {
 
         let short = fetch_account_page(SHORT_ACCOUNT_PAGE, None, &PageParams::first(20));
         assert_eq!(short.next_max_id, None);
+
+        let unlimited = fetch_account_page(ACCOUNT_PAGE, None, &PageParams::default());
+        assert_eq!(
+            unlimited.next_max_id, None,
+            "without a limit a page is not known to be full, so no cursor is fabricated"
+        );
     }
 
     #[test]
-    fn a_read_without_a_token_carries_no_authorization_header() {
-        let instance = Instance::parse("https://nodus.example").expect("valid instance");
-        let anonymous = RestInstance::with_transport(&instance, "", DummyTransport);
-        let read = anonymous.get(
-            Url::parse("https://nodus.example/api/v1/accounts/1/statuses").expect("valid url"),
-        );
-        assert!(
-            read.headers.iter().all(|(name, _)| name != "Authorization"),
-            "an anonymous read must not present an empty credential"
-        );
+    fn link_next_cursor_accepts_until_id_aliases_and_ignores_unknown_cursors() {
+        for target in [
+            "/api/v1/accounts/1/followers?until_id=77",
+            "/api/v1/accounts/1/followers?untilId=77",
+            "/api/v1/accounts/1/followers?max_id=77",
+        ] {
+            let header = format!("<{target}>; rel=\"next\"");
+            let page = fetch_account_page(ACCOUNT_PAGE, Some(&header), &PageParams::first(2));
+            assert_eq!(page.next_max_id.as_deref(), Some("77"), "target {target:?}");
+        }
 
-        let signed_in = RestInstance::with_transport(&instance, "secret-token", DummyTransport);
-        let read = signed_in.get(
-            Url::parse("https://nodus.example/api/v1/accounts/1/statuses").expect("valid url"),
+        let page = fetch_account_page(
+            ACCOUNT_PAGE,
+            Some("</api/v1/accounts/1/followers?page=2>; rel=\"next\""),
+            &PageParams::first(2),
         );
         assert_eq!(
-            read.headers
-                .iter()
-                .find(|(name, _)| name == "Authorization")
-                .map(|(_, value)| value.as_str()),
-            Some("Bearer secret-token")
+            page.next_max_id, None,
+            "an unknown cursor form ends the crawl instead of guessing"
         );
+    }
+
+    #[test]
+    fn every_request_carries_contract_version_and_instance_host() {
+        let instance = Instance::parse("https://nodus.example/sub").expect("valid instance");
+        for (token, expected_auth) in [("", None), ("secret-token", Some("Bearer secret-token"))] {
+            let client = RestInstance::with_transport(&instance, token, DummyTransport);
+            let request = client.get(
+                Url::parse("https://nodus.example/sub/api/v1/accounts/1/statuses")
+                    .expect("valid url"),
+            );
+            let header = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(
+                header(CONTRACT_HEADER),
+                Some(nodus_shared::CONTRACT_VERSION)
+            );
+            assert_eq!(header(INSTANCE_HEADER), Some("nodus.example"));
+            assert_eq!(header("Authorization"), expected_auth);
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .all(|(name, _)| name != "Authorization" || !token.is_empty()),
+                "an anonymous read must not present an empty credential"
+            );
+        }
     }
 
     #[test]

@@ -20,13 +20,14 @@
 //! Detection never replaces the compatibility fallback.
 
 pub use nodus_client_core as core;
-pub use nodus_client_core::InstanceApi;
 pub use nodus_client_core::model::{
     FollowListFilter, FollowListQuery, FollowListSort, FollowListView, ProfilePostFilter,
     ProfilePostQuery, ProfilePostSort, ProfilePostsView,
 };
+pub use nodus_client_core::{ErrorDisposition, InstanceApi};
 pub use nodus_persist::{
-    CacheEnvelope, CacheKey, MemoryPersistence, Persistence, PersistenceError, VersionedPersistence,
+    CacheEnvelope, CacheKey, CacheKeyKind, CachePolicy, MemoryPersistence, Persistence,
+    PersistenceError, VersionedPersistence,
 };
 pub use nodus_runtime::{
     Answer, Budget, Clock, Drive, Driver, FixedClock, Headless, OnlineState, Plan, Reads,
@@ -49,6 +50,14 @@ pub use nodus_protocol::{
     SyncTopicParseError, Token, Transport, Verb,
 };
 
+#[cfg(all(target_arch = "wasm32", feature = "wasm", feature = "mastodon"))]
+pub use nodus_mastodon::MastodonBrowserInstance;
+#[cfg(all(feature = "native", feature = "mastodon"))]
+pub use nodus_mastodon::MastodonHttpInstance;
+#[cfg(all(target_arch = "wasm32", feature = "wasm", feature = "misskey"))]
+pub use nodus_misskey::MisskeyBrowserInstance;
+#[cfg(all(feature = "native", feature = "misskey"))]
+pub use nodus_misskey::MisskeyHttpInstance;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 pub use nodus_protocol::{BrowserInstance, GlooTransport, NodusBrowserInstance};
 #[cfg(feature = "native")]

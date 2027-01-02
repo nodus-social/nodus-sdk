@@ -28,7 +28,21 @@ use crate::model::{
 /// [`crate::Error`] at its boundary.
 pub trait InstanceApi {
     /// Transport error type.
-    type Error: Debug;
+    type Error: Debug + 'static;
+
+    /// Classify a transport error for automatic retry decisions.
+    ///
+    /// The default recognises [`crate::Error`] by downcast and treats any other
+    /// error type as transient. Adapters with their own error type should override
+    /// this; the SDK never inspects formatted `Debug` output to decide retries.
+    fn error_disposition(&self, error: &Self::Error) -> crate::ErrorDisposition {
+        (error as &dyn core::any::Any)
+            .downcast_ref::<crate::Error>()
+            .map_or(
+                crate::ErrorDisposition::Transient,
+                crate::Error::disposition,
+            )
+    }
 
     /// The server's `/api/v1/meta` handshake, when the server publishes one.
     ///

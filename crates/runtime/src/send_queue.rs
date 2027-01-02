@@ -5,8 +5,8 @@
 //! [`CacheKey::SendQueue`], expose optimistic local-echo statuses via
 //! [`SendQueueState::local_echoes`], and flush FIFO with per-item retry state.
 
-use nodus_client_core::InstanceApi;
 use nodus_client_core::model::LocalId;
+use nodus_client_core::{ErrorDisposition, InstanceApi};
 use nodus_persist::{CacheKey, Persistence};
 use nodus_state::{
     Command, LocalEchoStatus, QueuedAction, QueuedItem, SendErrorKind, SendQueueState,
@@ -15,34 +15,6 @@ use nodus_state::{
 use crate::clock::Clock;
 use crate::error::{PersistenceError, SdkError};
 use crate::sdk::Sdk;
-
-/// Classifies a formatted error string as transient or permanent.
-#[must_use]
-pub fn classify_error_message(msg: &str) -> SendErrorKind {
-    let lower = msg.to_ascii_lowercase();
-    let permanent_markers = [
-        "400",
-        "401",
-        "403",
-        "404",
-        "413",
-        "422",
-        "unauthorized",
-        "forbidden",
-        "unprocessable",
-        "invalid",
-        "not found",
-        "bad request",
-    ];
-    if permanent_markers
-        .iter()
-        .any(|marker| lower.contains(marker))
-    {
-        SendErrorKind::Permanent
-    } else {
-        SendErrorKind::Transient
-    }
-}
 
 /// Outcome of one [`Sdk::flush_send_queue`] pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,6 +25,8 @@ pub struct SendQueueReport {
     pub failed: usize,
     /// Total items still remaining in the queue after this pass.
     pub remaining: usize,
+    /// Whether persisting queue progress failed during this pass.
+    pub persist_failed: bool,
 }
 
 impl<I, P, C> Sdk<I, P, C>
@@ -75,8 +49,11 @@ where
             return Ok(());
         };
         if state.items.is_empty() {
-            let _ = self.persistence.remove(&key).await;
-            return Ok(());
+            return self
+                .persistence
+                .remove(&key)
+                .await
+                .map_err(SdkError::Persistence);
         }
         let bytes = serde_json::to_vec(state)
             .map_err(|error| SdkError::Persistence(PersistenceError::Serde(error.to_string())))?;
@@ -173,9 +150,13 @@ where
         Ok(removed)
     }
 
-    /// Restores queued items for the active session from persistence, resetting any
-    /// interrupted `Sending` items back to `Pending`.
+    /// Restores queued items for the active session from persistence.
+    ///
+    /// An item left `Sending` by a previous process is recovered as failed/wedged
+    /// instead of being auto-resent: the interrupted request may already have
+    /// reached the instance, and the caller should verify before retrying it.
     pub async fn restore_send_queue(&self) -> Result<usize, SdkError<I::Error>> {
+        let epoch = self.session_epoch.get();
         let Some(key) = self.send_queue_key() else {
             return Ok(0);
         };
@@ -187,9 +168,12 @@ where
         else {
             return Ok(0);
         };
+        if self.session_epoch.get() != epoch {
+            return Ok(0);
+        }
         let mut restored: SendQueueState = serde_json::from_slice(&bytes)
             .map_err(|error| SdkError::Persistence(PersistenceError::Serde(error.to_string())))?;
-        restored.reset_in_flight();
+        restored.recover_interrupted();
         let count = restored.items.len();
         self.dispatch(Command::SendQueueUpdated(restored));
         Ok(count)
@@ -222,7 +206,7 @@ where
         &self,
         action: QueuedAction,
         epoch: u64,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, I::Error> {
         match action {
             QueuedAction::PostStatus(draft) => match self.instance.post_status(&draft).await {
                 Ok(status) => {
@@ -232,7 +216,7 @@ where
                     }
                     Ok(Some(server_id))
                 }
-                Err(error) => Err(format!("{error:?}")),
+                Err(error) => Err(error),
             },
             QueuedAction::DeleteStatus { id } => match self.instance.delete_status(&id).await {
                 Ok(()) => {
@@ -241,16 +225,15 @@ where
                     }
                     Ok(None)
                 }
-                Err(error) => Err(format!("{error:?}")),
+                Err(error) => Err(error),
             },
             QueuedAction::Follow { account_id, on } => {
                 let target = LocalId(account_id);
-                let res = if on {
-                    self.instance.follow(&target).await
+                if on {
+                    self.instance.follow(&target).await.map(|_| None)
                 } else {
-                    self.instance.unfollow(&target).await
-                };
-                res.map(|_| None).map_err(|error| format!("{error:?}"))
+                    self.instance.unfollow(&target).await.map(|_| None)
+                }
             }
         }
     }
@@ -258,6 +241,10 @@ where
     /// Attempts to deliver eligible queued items FIFO, persisting progress after each item.
     ///
     /// Guards against concurrent flush passes so a reconnect + manual retry cannot double-send.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the flush loop keeps the in-flight marker, send, retry classification and persistence in one readable sequence"
+    )]
     pub async fn flush_send_queue(&self) -> SendQueueReport {
         struct FlushGuard<'a> {
             flag: &'a core::cell::Cell<bool>,
@@ -272,6 +259,7 @@ where
                 sent: 0,
                 failed: 0,
                 remaining: self.state.send_queue.with(|state| state.items.len()),
+                persist_failed: false,
             };
         }
         let snapshot = self.state.send_queue.get();
@@ -280,6 +268,7 @@ where
                 sent: 0,
                 failed: 0,
                 remaining: snapshot.items.len(),
+                persist_failed: false,
             };
         }
         self.flushing_send_queue.set(true);
@@ -308,9 +297,23 @@ where
                 break;
             };
             let txn_id = item.txn_id.clone();
-            let mut sending = self.state.send_queue.get();
+            let before = self.state.send_queue.get();
+            let mut sending = before.clone();
             sending.mark_sending(&txn_id);
-            self.dispatch(Command::SendQueueUpdated(sending));
+            self.dispatch(Command::SendQueueUpdated(sending.clone()));
+            // Record the in-flight marker before the network call: if the process
+            // dies or the post-send write fails, restore sees `Sending` and does not
+            // blindly resend an action that may already have reached the instance.
+            if self.persist_send_queue(&sending).await.is_err() {
+                if self.session_epoch.get() == epoch {
+                    self.dispatch(Command::SendQueueUpdated(before));
+                }
+                report.persist_failed = true;
+                break;
+            }
+            if self.session_epoch.get() != epoch {
+                break;
+            }
 
             let outcome = self.execute_queued_action(item.action, epoch).await;
             if self.session_epoch.get() != epoch {
@@ -328,15 +331,21 @@ where
                     report.sent += 1;
                 }
                 Err(error) => {
-                    let kind = classify_error_message(&error);
-                    next.mark_failed_classified(&txn_id, error, kind, now_ms);
+                    let kind = match self.instance.error_disposition(&error) {
+                        ErrorDisposition::Transient => SendErrorKind::Transient,
+                        ErrorDisposition::Permanent => SendErrorKind::Permanent,
+                    };
+                    next.mark_failed_classified(&txn_id, format!("{error:?}"), kind, now_ms);
                     report.failed += 1;
                     // Back off / wedge rather than spinning on the same item in a tight loop.
                     stop_loop = true;
                 }
             }
             self.dispatch(Command::SendQueueUpdated(next.clone()));
-            let _ = self.persist_send_queue(&next).await;
+            if self.persist_send_queue(&next).await.is_err() {
+                report.persist_failed = true;
+                stop_loop = true;
+            }
             if stop_loop {
                 break;
             }
@@ -348,7 +357,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context as TaskContext, Poll};
+    use std::collections::VecDeque;
     use std::rc::Rc;
 
     use nodus_client_core::model::{
@@ -357,6 +370,8 @@ mod tests {
         Relationship, SearchResults, Status, StreamKind, Visibility,
     };
     use nodus_persist::MemoryPersistence;
+    use nodus_protocol::rest::{HttpRequest, HttpResponse, Transport};
+    use nodus_protocol::{Instance, RestInstance};
     use nodus_state::Session;
 
     use super::*;
@@ -641,6 +656,190 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct SharedPersist(Rc<MemoryPersistence>);
+    impl Persistence for SharedPersist {
+        fn load(
+            &self,
+            key: &CacheKey,
+        ) -> impl core::future::Future<Output = Result<Option<Vec<u8>>, PersistenceError>> {
+            self.0.load(key)
+        }
+        fn store(
+            &self,
+            key: &CacheKey,
+            value: Vec<u8>,
+        ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.0.store(key, value)
+        }
+        fn remove(
+            &self,
+            key: &CacheKey,
+        ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.0.remove(key)
+        }
+        fn clear(&self) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.0.clear()
+        }
+    }
+
+    #[derive(Clone)]
+    struct FlakyPersist {
+        inner: SharedPersist,
+        stores: Rc<Cell<usize>>,
+        fail_store_on: Rc<Cell<Option<usize>>>,
+    }
+
+    impl FlakyPersist {
+        fn new(inner: SharedPersist, fail_store_on: usize) -> Self {
+            Self {
+                inner,
+                stores: Rc::new(Cell::new(0)),
+                fail_store_on: Rc::new(Cell::new(Some(fail_store_on))),
+            }
+        }
+    }
+
+    impl Persistence for FlakyPersist {
+        fn load(
+            &self,
+            key: &CacheKey,
+        ) -> impl core::future::Future<Output = Result<Option<Vec<u8>>, PersistenceError>> {
+            self.inner.load(key)
+        }
+        fn store(
+            &self,
+            key: &CacheKey,
+            value: Vec<u8>,
+        ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            let call = self.stores.get() + 1;
+            self.stores.set(call);
+            let fail = self.fail_store_on.get() == Some(call);
+            async move {
+                if fail {
+                    Err(PersistenceError::Unavailable("quota exceeded".to_owned()))
+                } else {
+                    self.inner.store(key, value).await
+                }
+            }
+        }
+        fn remove(
+            &self,
+            key: &CacheKey,
+        ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.inner.remove(key)
+        }
+        fn clear(&self) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.inner.clear()
+        }
+    }
+
+    struct GateFuture {
+        inner: core::future::Ready<Result<Option<Vec<u8>>, PersistenceError>>,
+        gate: Rc<Cell<bool>>,
+    }
+
+    impl Future for GateFuture {
+        type Output = Result<Option<Vec<u8>>, PersistenceError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+            if !self.gate.get() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll(cx)
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedPersist {
+        inner: SharedPersist,
+        gate: Rc<Cell<bool>>,
+    }
+
+    impl Persistence for GatedPersist {
+        fn load(
+            &self,
+            key: &CacheKey,
+        ) -> impl core::future::Future<Output = Result<Option<Vec<u8>>, PersistenceError>> {
+            let value = block_on(self.inner.load(key));
+            GateFuture {
+                inner: core::future::ready(value),
+                gate: Rc::clone(&self.gate),
+            }
+        }
+        fn store(
+            &self,
+            key: &CacheKey,
+            value: Vec<u8>,
+        ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.inner.store(key, value)
+        }
+        fn remove(
+            &self,
+            key: &CacheKey,
+        ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.inner.remove(key)
+        }
+        fn clear(&self) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
+            self.inner.clear()
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct StatusTransport {
+        responses: Rc<RefCell<VecDeque<HttpResponse>>>,
+        requests: Rc<RefCell<Vec<HttpRequest>>>,
+    }
+
+    impl Transport for StatusTransport {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> impl Future<Output = core::result::Result<HttpResponse, nodus_protocol::Error>>
+        {
+            self.requests.borrow_mut().push(request);
+            let response = self
+                .responses
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(HttpResponse {
+                    status: 200,
+                    retry_after_s: None,
+                    link: None,
+                    backfill_pending: false,
+                    body: b"{}".to_vec(),
+                });
+            core::future::ready(Ok(response))
+        }
+    }
+
+    fn session(account_id: &str) -> Session {
+        Session {
+            host: "nodus.test".to_owned(),
+            account_id: account_id.to_owned(),
+            acct: "ada".to_owned(),
+            scopes: vec!["write:statuses".to_owned()],
+        }
+    }
+
+    fn draft(text: &str) -> Draft {
+        Draft {
+            text: text.to_owned(),
+            visibility: Visibility::Public,
+            in_reply_to_id: None,
+            idempotency_key: None,
+            media_ids: Vec::new(),
+            spoiler_text: String::new(),
+            sensitive: false,
+            poll: None,
+            language: None,
+            place: None,
+            event: None,
+            group_id: None,
+        }
+    }
+
     fn block_on<F: core::future::Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);
         let mut ctx = core::task::Context::from_waker(core::task::Waker::noop());
@@ -650,36 +849,13 @@ mod tests {
         }
     }
 
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let mut ctx = TaskContext::from_waker(core::task::Waker::noop());
+        future.poll(&mut ctx)
+    }
+
     #[test]
     fn send_queue_persists_retries_and_flushes_with_idempotency_key() {
-        #[derive(Clone)]
-        struct SharedPersist(Rc<MemoryPersistence>);
-        impl Persistence for SharedPersist {
-            fn load(
-                &self,
-                key: &CacheKey,
-            ) -> impl core::future::Future<Output = Result<Option<Vec<u8>>, PersistenceError>>
-            {
-                self.0.load(key)
-            }
-            fn store(
-                &self,
-                key: &CacheKey,
-                value: Vec<u8>,
-            ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
-                self.0.store(key, value)
-            }
-            fn remove(
-                &self,
-                key: &CacheKey,
-            ) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
-                self.0.remove(key)
-            }
-            fn clear(&self) -> impl core::future::Future<Output = Result<(), PersistenceError>> {
-                self.0.clear()
-            }
-        }
-
         let instance = TestInstance::default();
         *instance.fail_post.borrow_mut() = true;
         let persistence = Rc::new(MemoryPersistence::new());
@@ -821,12 +997,20 @@ mod tests {
         });
 
         assert_eq!(
-            classify_error_message("HTTP 503 service unavailable"),
-            SendErrorKind::Transient
+            nodus_client_core::Error::Status {
+                status: 503,
+                message: "service unavailable".to_owned(),
+            }
+            .disposition(),
+            ErrorDisposition::Transient
         );
         assert_eq!(
-            classify_error_message("HTTP 422 unprocessable entity"),
-            SendErrorKind::Permanent
+            nodus_client_core::Error::Status {
+                status: 422,
+                message: "unprocessable entity".to_owned(),
+            }
+            .disposition(),
+            ErrorDisposition::Permanent
         );
 
         q.mark_failed_classified("local-1", "503".to_owned(), SendErrorKind::Transient, 1_000);
@@ -877,5 +1061,127 @@ mod tests {
         };
         assert_eq!(q.reconcile_remote_echo(&remote).as_deref(), Some("local-1"));
         assert_eq!(q.items, Vec::<QueuedItem>::new());
+    }
+
+    #[test]
+    fn flush_classifies_typed_http_status_without_string_sniffing() {
+        for (status, expect_wedged) in [(422, true), (503, false)] {
+            let transport = StatusTransport::default();
+            transport.responses.borrow_mut().push_back(HttpResponse {
+                status,
+                retry_after_s: None,
+                link: None,
+                backfill_pending: false,
+                body: br#"{"error":"failure"}"#.to_vec(),
+            });
+            let instance = Instance::parse("https://nodus.example")
+                .map(|instance| RestInstance::with_transport(&instance, "token", transport))
+                .expect("instance");
+            let sdk = Sdk::new(
+                instance,
+                SharedPersist(Rc::new(MemoryPersistence::new())),
+                FixedClock::at(1_000),
+            );
+            sdk.adopt_session(session("1"));
+            block_on(sdk.enqueue_action(QueuedAction::PostStatus(draft("hello"))))
+                .expect("enqueue");
+            let report = block_on(sdk.flush_send_queue());
+            assert_eq!(report.failed, 1);
+            assert_eq!(report.remaining, 1);
+            assert_eq!(sdk.send_queue().wedged, expect_wedged, "status {status}");
+            let item = &sdk.send_queue().items[0];
+            assert_eq!(
+                item.error_kind,
+                Some(if expect_wedged {
+                    SendErrorKind::Permanent
+                } else {
+                    SendErrorKind::Transient
+                }),
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_persist_after_send_leaves_a_sending_marker_instead_of_blind_resend() {
+        let instance = TestInstance::default();
+        let persistence = Rc::new(MemoryPersistence::new());
+        let storage = SharedPersist(Rc::clone(&persistence));
+        // Enqueue #1, enqueue #2, pre-send marker #3, post-send progress #4 fails.
+        let flaky = FlakyPersist::new(storage, 4);
+        let sdk = Sdk::new(instance.clone(), flaky, FixedClock::at(1_000));
+        sdk.adopt_session(session("1"));
+
+        let first_txn = block_on(sdk.enqueue_action(QueuedAction::PostStatus(draft("first"))))
+            .expect("enqueue 1");
+        block_on(sdk.enqueue_action(QueuedAction::PostStatus(draft("second")))).expect("enqueue 2");
+        let report = block_on(sdk.flush_send_queue());
+        assert_eq!(report.sent, 1);
+        assert_eq!(report.remaining, 1);
+        assert!(report.persist_failed);
+        assert_eq!(
+            *instance.posted_keys.borrow(),
+            vec![Some(first_txn)],
+            "only the first item was sent before persistence failed"
+        );
+
+        let reloaded = Sdk::new(
+            instance.clone(),
+            SharedPersist(Rc::clone(&persistence)),
+            FixedClock::at(2_000),
+        );
+        reloaded.adopt_session(session("1"));
+        assert_eq!(
+            block_on(reloaded.restore_send_queue()).expect("restore"),
+            2,
+            "the in-flight marker and the second pending item are both restored"
+        );
+        assert!(reloaded.send_queue().wedged);
+        let after = block_on(reloaded.flush_send_queue());
+        assert_eq!(after.sent, 0);
+        assert_eq!(after.remaining, 2);
+        assert_eq!(
+            instance.posted_keys.borrow().len(),
+            1,
+            "an interrupted send must not be blindly posted again after reload"
+        );
+    }
+
+    #[test]
+    fn restore_send_queue_discards_a_load_that_finished_after_account_switch() {
+        let inner = Rc::new(MemoryPersistence::new());
+        let seed = Sdk::new(
+            TestInstance::default(),
+            SharedPersist(Rc::clone(&inner)),
+            FixedClock::at(1_000),
+        );
+        seed.adopt_session(session("acct-a"));
+        block_on(seed.enqueue_action(QueuedAction::PostStatus(draft("belongs to acct-a"))))
+            .expect("seed queue");
+
+        let gate = Rc::new(Cell::new(false));
+        let sdk = Sdk::new(
+            TestInstance::default(),
+            GatedPersist {
+                inner: SharedPersist(Rc::clone(&inner)),
+                gate: Rc::clone(&gate),
+            },
+            FixedClock::at(2_000),
+        );
+        sdk.adopt_session(session("acct-a"));
+        let mut restore = core::pin::pin!(sdk.restore_send_queue());
+        assert!(matches!(poll_once(restore.as_mut()), Poll::Pending));
+
+        sdk.adopt_session(session("acct-b"));
+        gate.set(true);
+        let restored = match poll_once(restore.as_mut()) {
+            Poll::Ready(result) => result.expect("restore result"),
+            Poll::Pending => panic!("the gate was opened"),
+        };
+        assert_eq!(restored, 0);
+        assert!(
+            sdk.send_queue().items.is_empty(),
+            "a stale account's queue must not land in the new session"
+        );
     }
 }

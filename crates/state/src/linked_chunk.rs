@@ -14,6 +14,12 @@ pub struct GapToken {
     pub id: u64,
     /// Cursor (`max_id`) to request items older than the chunk before this gap.
     pub max_id: String,
+    /// Last loaded item immediately before this gap, anchoring its position.
+    ///
+    /// `None` means the gap starts before any loaded item (or the page predates
+    /// positional anchors and the position must be inferred when reconstructing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// One node in a [`LinkedChunk`].
@@ -54,6 +60,15 @@ impl<T, G> LinkedChunk<T, G> {
                 chunks: vec![Chunk::Items(items)],
             }
         }
+    }
+
+    /// Creates a linked chunk from explicit chunks, dropping empty item chunks and
+    /// coalescing adjacent item chunks.
+    #[must_use]
+    pub(crate) fn from_chunks(chunks: Vec<Chunk<T, G>>) -> Self {
+        let mut chunk = Self { chunks };
+        chunk.normalize();
+        chunk
     }
 
     /// Raw chunks in display order.
@@ -235,7 +250,15 @@ impl<T, G> LinkedChunk<T, G> {
         let mut overlapped = false;
         for item in incoming {
             if self.contains(&item) {
-                overlapped = true;
+                // Only an overlap with the history after this gap stitches it shut;
+                // a duplicate of the chunk before the gap must not close a hole.
+                let overlaps_later = self.chunks[pos + 1..].iter().any(|chunk| match chunk {
+                    Chunk::Items(items) => items.iter().any(|held| held == &item),
+                    Chunk::Gap(_) => false,
+                });
+                if overlaps_later {
+                    overlapped = true;
+                }
             } else if !deduped.contains(&item) {
                 deduped.push(item);
             }
@@ -288,6 +311,7 @@ mod tests {
             Some(GapToken {
                 id: 1,
                 max_id: "s4".to_owned(),
+                after: None,
             }),
         );
         assert!(!gapped);
@@ -306,6 +330,7 @@ mod tests {
             Some(GapToken {
                 id: 7,
                 max_id: "s9".to_owned(),
+                after: None,
             }),
         );
         assert!(gapped);
@@ -325,6 +350,7 @@ mod tests {
             Some(GapToken {
                 id: 1,
                 max_id: "s7".to_owned(),
+                after: None,
             }),
         );
 
@@ -334,6 +360,7 @@ mod tests {
             Some(GapToken {
                 id: 2,
                 max_id: "s5".to_owned(),
+                after: None,
             }),
         ));
         assert_eq!(lc.gaps().map(|g| g.id).collect::<Vec<_>>(), vec![2]);
@@ -348,6 +375,7 @@ mod tests {
             Some(GapToken {
                 id: 3,
                 max_id: "s2".to_owned(),
+                after: None,
             }),
         ));
         assert_eq!(lc.gaps().count(), 0);

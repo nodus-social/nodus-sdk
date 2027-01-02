@@ -6,11 +6,21 @@
 //! read back deliberately, and these round trips live here so `lib.rs` stays about
 //! the read surface.
 
-use nodus_client_core::Result;
+use core::future::Future;
+
+use nodus_client_core::actions::StatusActions;
+use nodus_client_core::model::{
+    Account, Attendance, Draft, HistoryEntry, Page, PageParams, Poll, Status,
+};
 use nodus_client_core::rest::Transport;
+use nodus_client_core::{Error, InstanceApi, Result};
 use serde_json::{Value, json};
 
 use crate::MisskeyInstance;
+
+fn unsupported<T>(verb: &'static str) -> Result<T> {
+    Err(Error::Unsupported(verb))
+}
 
 /// The reactions on one note, keyed the way Misskey stores them.
 ///
@@ -148,6 +158,97 @@ impl<T: Transport> MisskeyInstance<T> {
             .call("/api/notes/show", json!({ "noteId": note_id }))
             .await?;
         Ok(Reactions::from_note(&note))
+    }
+
+    async fn favourite_status(&self, note_id: &str, favourite: bool) -> Result<Status> {
+        let path = if favourite {
+            "/api/notes/favorites/create"
+        } else {
+            "/api/notes/favorites/delete"
+        };
+        let response = self.call(path, json!({ "noteId": note_id })).await?;
+        let flag = response
+            .get("isFavorited")
+            .and_then(Value::as_bool)
+            .unwrap_or(favourite);
+        let mut status = InstanceApi::status(self, note_id).await?;
+        // Misskey's private favourite is the shared model's `favourited` flag;
+        // the raw converter stores it in `bookmarked` because a note has no star flag.
+        status.favourited = flag;
+        status.bookmarked = false;
+        Ok(status)
+    }
+}
+
+impl<T: Transport> StatusActions for MisskeyInstance<T> {
+    type Error = Error;
+
+    async fn favourite(&self, id: &str) -> Result<Status> {
+        self.favourite_status(id, true).await
+    }
+
+    async fn unfavourite(&self, id: &str) -> Result<Status> {
+        self.favourite_status(id, false).await
+    }
+
+    fn reblog(&self, _id: &str) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("boosting"))
+    }
+
+    fn unreblog(&self, _id: &str) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("undoing a boost"))
+    }
+
+    fn bookmark(&self, _id: &str) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("bookmarking"))
+    }
+
+    fn unbookmark(&self, _id: &str) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("removing a bookmark"))
+    }
+
+    fn pin(&self, _id: &str) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("pinning"))
+    }
+
+    fn unpin(&self, _id: &str) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("unpinning"))
+    }
+
+    fn edit_status(&self, _id: &str, _draft: &Draft) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("editing a note"))
+    }
+
+    fn vote(&self, _poll_id: &str, _choices: &[usize]) -> impl Future<Output = Result<Poll>> {
+        core::future::ready(unsupported("voting"))
+    }
+
+    fn attend(
+        &self,
+        _id: &str,
+        _attendance: Option<Attendance>,
+    ) -> impl Future<Output = Result<Status>> {
+        core::future::ready(unsupported("event attendance"))
+    }
+
+    fn history(&self, _id: &str) -> impl Future<Output = Result<Vec<HistoryEntry>>> {
+        core::future::ready(unsupported("the edit history"))
+    }
+
+    fn reblogged_by(
+        &self,
+        _id: &str,
+        _params: PageParams,
+    ) -> impl Future<Output = Result<Page<Account>>> {
+        core::future::ready(unsupported("listing boosts"))
+    }
+
+    fn favourited_by(
+        &self,
+        _id: &str,
+        _params: PageParams,
+    ) -> impl Future<Output = Result<Page<Account>>> {
+        core::future::ready(unsupported("listing favourites"))
     }
 }
 

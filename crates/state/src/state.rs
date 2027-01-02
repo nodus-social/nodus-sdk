@@ -128,6 +128,7 @@ impl TimelinePage {
     /// reader has already scrolled through, and duplicates are dropped by id so a
     /// paging hiccup cannot render the same status twice.
     pub fn append(&mut self, older: Self) {
+        let before = self.status_ids.len();
         let mut known: std::collections::HashSet<String> =
             self.status_ids.iter().cloned().collect();
         self.status_ids.extend(
@@ -136,7 +137,24 @@ impl TimelinePage {
                 .into_iter()
                 .filter(|id| known.insert(id.clone())),
         );
-        self.max_id = older.max_id;
+        // An empty or all-duplicate continuation made no progress: keep the cursor
+        // that got us here instead of rolling it back to the older page's empty end.
+        if self.status_ids.len() > before {
+            self.max_id = older.max_id;
+        }
+        let first_gap_id = self.gaps.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        for (index, gap) in older.gaps.into_iter().enumerate() {
+            let id = first_gap_id + index as u64;
+            let after = gap
+                .after
+                .filter(|anchor| self.status_ids.iter().any(|id| id == anchor))
+                .or_else(|| self.status_ids.last().cloned());
+            self.gaps.push(GapToken {
+                id,
+                max_id: gap.max_id,
+                after,
+            });
+        }
     }
 
     /// Merges a fresh head page at the front without wiping scrolled history.
@@ -144,19 +162,21 @@ impl TimelinePage {
     /// If `fresh` overlaps held ids, they stitch seamlessly. If disjoint and `fresh.max_id`
     /// is present, a [`GapToken`] is recorded so callers can fetch the missing window later.
     pub fn merge_head(&mut self, fresh: Self) -> Option<GapToken> {
-        if self.status_ids.is_empty() {
+        if self.status_ids.is_empty() && self.gaps.is_empty() {
             *self = fresh;
             return None;
         }
         let next_gap_id = self.gaps.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        let fresh_ids = fresh.status_ids;
+        let anchor = fresh_ids.last().cloned();
         let candidate_gap = fresh.max_id.clone().map(|max_id| GapToken {
             id: next_gap_id,
             max_id,
+            after: anchor,
         });
-        let mut lc =
-            LinkedChunk::<String, GapToken>::from_items(std::mem::take(&mut self.status_ids));
-        let inserted = lc.push_front_page(fresh.status_ids, candidate_gap.clone());
-        self.status_ids = lc.items().cloned().collect();
+        let mut lc = self.to_linked();
+        let inserted = lc.push_front_page(fresh_ids, candidate_gap);
+        self.sync_from_linked(&lc);
         if let Some(fetched_at) = fresh.fetched_at {
             self.fetched_at = Some(
                 self.fetched_at
@@ -164,10 +184,7 @@ impl TimelinePage {
             );
         }
         if inserted {
-            if let Some(gap) = candidate_gap {
-                self.gaps.push(gap.clone());
-                return Some(gap);
-            }
+            return self.gaps.iter().find(|gap| gap.id == next_gap_id).cloned();
         }
         None
     }
@@ -177,60 +194,117 @@ impl TimelinePage {
         if self.status_ids.iter().any(|held| held == &id) {
             return false;
         }
+        for gap in &mut self.gaps {
+            if gap.after.is_none() {
+                gap.after = Some(id.clone());
+            }
+        }
         self.status_ids.insert(0, id);
         true
     }
 
     /// Resolves one recorded gap with fetched ids and an optional continuation cursor.
+    ///
+    /// Only the missing window at `gap_id` is spliced; scrolled chunks before and after
+    /// keep their positions, duplicates are dropped, and a continuation token stays at
+    /// the same position until the fetched page overlaps the chunk after the gap.
     pub fn fill_gap(
         &mut self,
         gap_id: u64,
         fetched: Vec<String>,
         next_cursor: Option<String>,
     ) -> bool {
-        let Some(pos) = self.gaps.iter().position(|g| g.id == gap_id) else {
+        if !self.gaps.iter().any(|g| g.id == gap_id) {
             return false;
-        };
-        let mut lc = LinkedChunk::<String, GapToken>::new();
-        let mut chunks_items = std::mem::take(&mut self.status_ids);
-        let gap = self.gaps.remove(pos);
-        // Split at the first item whose id is strictly smaller? Keep order via linked chunk:
-        // prepend the fetched items before the existing history when they don't overlap,
-        // or stitch inline with deduplication.
-        if !chunks_items.is_empty() {
-            lc = LinkedChunk::from_items(std::mem::take(&mut chunks_items));
         }
-        let next_gap_id = self.gaps.iter().map(|g| g.id).max().unwrap_or(gap.id) + 1;
-        let cont_gap = next_cursor.map(|max_id| GapToken {
+        let next_gap_id = self.gaps.iter().map(|g| g.id).max().unwrap_or(gap_id) + 1;
+        let continuation = next_cursor.map(|max_id| GapToken {
             id: next_gap_id,
             max_id,
+            after: None,
         });
-        let overlapped = !fetched.is_empty() && fetched.iter().any(|id| lc.contains(id));
-        let mut deduped = Vec::with_capacity(fetched.len());
-        for id in fetched {
-            if !lc.contains(&id) && !deduped.contains(&id) {
-                deduped.push(id);
+        let mut lc = self.to_linked();
+        let resolved = lc.resolve_gap(|gap| gap.id == gap_id, fetched, continuation);
+        if resolved {
+            self.sync_from_linked(&lc);
+        }
+        resolved
+    }
+
+    /// Reconstructs the chunk sequence from the flat ids and positional gap anchors.
+    fn to_linked(&self) -> LinkedChunk<String, GapToken> {
+        if self.gaps.is_empty() {
+            return LinkedChunk::from_items(self.status_ids.clone());
+        }
+        let mut positioned: Vec<(usize, usize, GapToken)> = self
+            .gaps
+            .iter()
+            .enumerate()
+            .map(|(order, gap)| {
+                let boundary = gap
+                    .after
+                    .as_deref()
+                    .and_then(|anchor| {
+                        self.status_ids
+                            .iter()
+                            .position(|id| id == anchor)
+                            .map(|index| index + 1)
+                    })
+                    .or_else(|| {
+                        // Older persisted pages have no anchor: the common cursor is the
+                        // last item of the chunk before the gap, so try it as a fallback.
+                        self.status_ids
+                            .iter()
+                            .position(|id| id == &gap.max_id)
+                            .map(|index| index + 1)
+                            .filter(|_| gap.after.is_none())
+                    })
+                    .unwrap_or(0);
+                (boundary, order, gap.clone())
+            })
+            .collect();
+        positioned.sort_by_key(|(boundary, order, _)| (*boundary, *order));
+        let mut chunks = Vec::new();
+        let mut cursor = 0usize;
+        for (boundary, _, mut gap) in positioned {
+            let boundary = boundary.min(self.status_ids.len());
+            if boundary > cursor {
+                chunks.push(Chunk::Items(self.status_ids[cursor..boundary].to_vec()));
+                cursor = boundary;
+            }
+            gap.after = boundary
+                .checked_sub(1)
+                .and_then(|index| self.status_ids.get(index).cloned());
+            chunks.push(Chunk::Gap(gap));
+        }
+        if cursor < self.status_ids.len() {
+            chunks.push(Chunk::Items(self.status_ids[cursor..].to_vec()));
+        }
+        LinkedChunk::from_chunks(chunks)
+    }
+
+    /// Writes a chunk sequence back to `status_ids` and anchored `gaps`.
+    fn sync_from_linked(&mut self, lc: &LinkedChunk<String, GapToken>) {
+        let mut status_ids = Vec::new();
+        let mut gaps = Vec::new();
+        let mut last_item: Option<String> = None;
+        for chunk in lc.chunks() {
+            match chunk {
+                Chunk::Items(items) => {
+                    if let Some(tail) = items.last() {
+                        last_item = Some(tail.clone());
+                    }
+                    status_ids.extend(items.iter().cloned());
+                }
+                Chunk::Gap(gap) => {
+                    let mut gap = gap.clone();
+                    gap.after.clone_from(&last_item);
+                    gaps.push(gap);
+                }
             }
         }
-        let mut built = Vec::new();
-        if !deduped.is_empty() {
-            built.push(Chunk::Items(deduped));
-        }
-        if !overlapped {
-            if let Some(ref next) = cont_gap {
-                built.push(Chunk::Gap(next.clone()));
-                self.gaps.insert(pos, next.clone());
-            }
-        }
-        let mut all_ids = Vec::new();
-        for chunk in built {
-            if let Chunk::Items(items) = chunk {
-                all_ids.extend(items);
-            }
-        }
-        all_ids.extend(lc.items().cloned());
-        self.status_ids = all_ids;
-        true
+        self.status_ids = status_ids;
+        self.gaps = gaps;
     }
 
     /// The cursor to request the next (older) page.
@@ -408,5 +482,115 @@ mod tests {
         assert!(held.prepend_live("1".to_owned()));
         assert!(!held.prepend_live("1".to_owned()));
         assert_eq!(held.status_ids, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn timeline_append_keeps_cursor_when_older_page_makes_no_progress() {
+        let mut held = page(&["1", "2"], Some("2"), Some(100));
+        held.append(page(&[], None, Some(50)));
+        assert_eq!(held.max_id.as_deref(), Some("2"));
+        held.append(page(&["2"], None, Some(50)));
+        assert_eq!(held.max_id.as_deref(), Some("2"));
+        held.append(page(&["3"], None, Some(50)));
+        assert_eq!(held.max_id, None, "navigation to a real final page ends");
+    }
+
+    #[test]
+    fn fill_gap_splices_at_the_gap_position_not_the_head() {
+        // Head ["10","9"], gap with max_id "9", older history ["2","1"].
+        let mut held = page(&["10", "9", "2", "1"], Some("1"), Some(100));
+        held.gaps.push(GapToken {
+            id: 1,
+            max_id: "9".to_owned(),
+            after: Some("9".to_owned()),
+        });
+        assert!(held.fill_gap(
+            1,
+            vec!["8".to_owned(), "9".to_owned(), "7".to_owned()],
+            None
+        ));
+        assert_eq!(held.status_ids, vec!["10", "9", "8", "7", "2", "1"]);
+        assert_eq!(held.gaps.len(), 0);
+        assert_eq!(held.max_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn fill_gap_keeps_a_middle_gap_and_continuation_positional_across_multiple_gaps() {
+        // Three loaded chunks: ["30","29"], GAP 1, ["20","19"], GAP 2, ["10","9"].
+        let mut held = page(&["30", "29", "20", "19", "10", "9"], Some("9"), Some(100));
+        held.gaps.push(GapToken {
+            id: 1,
+            max_id: "29".to_owned(),
+            after: Some("29".to_owned()),
+        });
+        held.gaps.push(GapToken {
+            id: 2,
+            max_id: "19".to_owned(),
+            after: Some("19".to_owned()),
+        });
+
+        // Resolve gap 1 partially; continuation stays between fetched ["28"] and "20".
+        assert!(held.fill_gap(1, vec!["28".to_owned()], Some("28".to_owned())));
+        assert_eq!(
+            held.status_ids,
+            vec!["30", "29", "28", "20", "19", "10", "9"]
+        );
+        assert_eq!(
+            held.gaps.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        assert_eq!(held.gaps[0].after.as_deref(), Some("28"));
+        assert_eq!(held.gaps[0].max_id, "28");
+
+        // Resolve gap 2 without overlapping the chunk after it; it stays put.
+        assert!(held.fill_gap(2, vec!["18".to_owned()], Some("18".to_owned())));
+        assert_eq!(
+            held.status_ids,
+            vec!["30", "29", "28", "20", "19", "18", "10", "9"]
+        );
+        let second = held
+            .gaps
+            .iter()
+            .find(|g| g.max_id == "18")
+            .expect("continuation");
+        assert_eq!(second.after.as_deref(), Some("18"));
+
+        // Continuing the first gap to the chunk after it closes without a new gap.
+        let first_cont = held
+            .gaps
+            .iter()
+            .find(|g| g.after.as_deref() == Some("28"))
+            .unwrap()
+            .id;
+        assert!(held.fill_gap(
+            first_cont,
+            vec!["27".to_owned(), "20".to_owned(), "19".to_owned()],
+            Some("27".to_owned())
+        ));
+        assert_eq!(
+            held.status_ids,
+            vec!["30", "29", "28", "27", "20", "19", "18", "10", "9"]
+        );
+        assert!(held.gaps.iter().all(|g| g.max_id != "27"));
+    }
+
+    #[test]
+    fn fill_gap_dedups_against_held_and_keeps_lead_anchor() {
+        let mut held = page(&["10", "9", "2", "1"], Some("1"), Some(100));
+        held.gaps.push(GapToken {
+            id: 1,
+            max_id: "9".to_owned(),
+            after: Some("9".to_owned()),
+        });
+        // Fetched overlaps only the preceding head chunk; the hole is not closed yet.
+        assert!(held.fill_gap(
+            1,
+            vec!["9".to_owned(), "8".to_owned(), "8".to_owned()],
+            Some("8".to_owned())
+        ));
+        assert_eq!(held.status_ids, vec!["10", "9", "8", "2", "1"]);
+        assert_eq!(held.gaps.len(), 1);
+        assert_eq!(held.gaps[0].max_id, "8");
+        assert_eq!(held.gaps[0].after.as_deref(), Some("8"));
     }
 }

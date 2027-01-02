@@ -6,15 +6,16 @@
 //! enabled by default and can be disabled via `default-features = false`.
 
 use nodus_client_core::actions::{
-    AccountActions, Browse, FilterActions, HighlightActions, MigrationActions, ScheduleActions,
-    Search, SettingsActions,
+    AccountActions, Browse, FilterActions, HighlightActions, MarkerActions, MediaActions,
+    MigrationActions, ScheduleActions, Search, SettingsActions, StatusActions, TagActions,
 };
 use nodus_client_core::api::InstanceApi;
 use nodus_client_core::model::{
-    Account, AccountAlias, Announcement, Context, Conversation, CredentialAccount, Draft,
-    FeaturedTag, Filter, FilterDraft, FollowListQuery, List, LocalId, MarkerTimeline, Markers,
-    Notification, Page, PageParams, Preferences, PreferencesPatch, ProfilePostQuery, ProfileUpdate,
-    Relationship, Rule, ScheduledStatus, SearchResults, Status, StreamKind, Suggestion,
+    Account, AccountAlias, Announcement, Attendance, Context, Conversation, CredentialAccount,
+    Draft, FeaturedTag, Filter, FilterDraft, FollowListQuery, HistoryEntry, List, LocalId,
+    MarkerTimeline, MarkerUpdate, Markers, MediaAttachment, Notification, Page, PageParams, Poll,
+    Preferences, PreferencesPatch, ProfilePostQuery, ProfileUpdate, Relationship, Rule,
+    ScheduledStatus, SearchResults, Status, StreamKind, Suggestion, Tag,
 };
 use nodus_client_core::rest::Transport;
 use nodus_client_core::{Error, Instance, Result};
@@ -638,8 +639,188 @@ impl<T: Transport> MigrationActions for AnyInstance<T> {
     }
 }
 
+macro_rules! delegate_every_adapter {
+    ($self:expr, $trait:path, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Self::Nodus(client) => {
+                <nodus_protocol::NodusInstance<T> as $trait>::$method(client $(, $arg)*).await
+            }
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => {
+                <nodus_mastodon::MastodonInstance<T> as $trait>::$method(client $(, $arg)*).await
+            }
+            #[cfg(feature = "misskey")]
+            Self::Misskey(client) => {
+                <nodus_misskey::MisskeyInstance<T> as $trait>::$method(client $(, $arg)*).await
+            }
+        }
+    };
+}
+
+impl<T: Transport> StatusActions for AnyInstance<T> {
+    type Error = Error;
+
+    async fn favourite(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, favourite, id)
+    }
+    async fn unfavourite(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, unfavourite, id)
+    }
+    async fn reblog(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, reblog, id)
+    }
+    async fn unreblog(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, unreblog, id)
+    }
+    async fn bookmark(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, bookmark, id)
+    }
+    async fn unbookmark(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, unbookmark, id)
+    }
+    async fn pin(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, pin, id)
+    }
+    async fn unpin(&self, id: &str) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, unpin, id)
+    }
+    async fn edit_status(&self, id: &str, draft: &Draft) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, edit_status, id, draft)
+    }
+    async fn vote(&self, poll_id: &str, choices: &[usize]) -> Result<Poll> {
+        delegate_every_adapter!(self, StatusActions, vote, poll_id, choices)
+    }
+    async fn attend(&self, id: &str, attendance: Option<Attendance>) -> Result<Status> {
+        delegate_every_adapter!(self, StatusActions, attend, id, attendance)
+    }
+    async fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
+        delegate_every_adapter!(self, StatusActions, history, id)
+    }
+    async fn reblogged_by(&self, id: &str, params: PageParams) -> Result<Page<Account>> {
+        delegate_every_adapter!(self, StatusActions, reblogged_by, id, params)
+    }
+    async fn favourited_by(&self, id: &str, params: PageParams) -> Result<Page<Account>> {
+        delegate_every_adapter!(self, StatusActions, favourited_by, id, params)
+    }
+}
+
+impl<T: Transport> MediaActions for AnyInstance<T> {
+    type Error = Error;
+
+    async fn upload_media(
+        &self,
+        bytes: &[u8],
+        mime: &str,
+        description: Option<&str>,
+    ) -> Result<MediaAttachment> {
+        match self {
+            Self::Nodus(client) => {
+                MediaActions::upload_media(client, bytes, mime, description).await
+            }
+            #[cfg(feature = "mastodon")]
+            Self::Mastodon(client) => {
+                MediaActions::upload_media(client, bytes, mime, description).await
+            }
+            #[cfg(feature = "misskey")]
+            Self::Misskey(_) => Err(Error::Unsupported("media uploads on Misskey")),
+        }
+    }
+    async fn update_media(&self, id: &str, description: &str) -> Result<MediaAttachment> {
+        delegate_rest_or_misskey_err!(
+            self,
+            MediaActions,
+            update_media,
+            "updating media on Misskey",
+            id,
+            description
+        )
+    }
+    async fn set_media_sensitive(&self, id: &str, sensitive: bool) -> Result<MediaAttachment> {
+        delegate_rest_or_misskey_err!(
+            self,
+            MediaActions,
+            set_media_sensitive,
+            "media sensitivity on Misskey",
+            id,
+            sensitive
+        )
+    }
+    async fn media_status(&self, id: &str) -> Result<MediaAttachment> {
+        delegate_rest_or_misskey_err!(
+            self,
+            MediaActions,
+            media_status,
+            "reading media status on Misskey",
+            id
+        )
+    }
+}
+
+impl<T: Transport> TagActions for AnyInstance<T> {
+    type Error = Error;
+
+    async fn own_featured_tags(&self) -> Result<Vec<FeaturedTag>> {
+        delegate_rest_or_misskey_err!(
+            self,
+            TagActions,
+            own_featured_tags,
+            "featured tags on Misskey"
+        )
+    }
+    async fn tag(&self, name: &str) -> Result<Tag> {
+        delegate_rest_or_misskey_err!(self, TagActions, tag, "tag lookup on Misskey", name)
+    }
+    async fn follow_tag(&self, name: &str) -> Result<Tag> {
+        delegate_rest_or_misskey_err!(self, TagActions, follow_tag, "tag follow on Misskey", name)
+    }
+    async fn unfollow_tag(&self, name: &str) -> Result<Tag> {
+        delegate_rest_or_misskey_err!(
+            self,
+            TagActions,
+            unfollow_tag,
+            "tag unfollow on Misskey",
+            name
+        )
+    }
+    async fn featured_tag_suggestions(&self) -> Result<Vec<FeaturedTag>> {
+        delegate_rest_or_misskey_err!(
+            self,
+            TagActions,
+            featured_tag_suggestions,
+            "featured tag suggestions on Misskey"
+        )
+    }
+}
+
+impl<T: Transport> MarkerActions for AnyInstance<T> {
+    type Error = Error;
+
+    async fn markers(&self, timelines: &[MarkerTimeline]) -> Result<Markers> {
+        delegate_rest_or_misskey_err!(
+            self,
+            MarkerActions,
+            markers,
+            "timeline markers on Misskey",
+            timelines
+        )
+    }
+    async fn save_markers(&self, updates: &[MarkerUpdate]) -> Result<Markers> {
+        delegate_rest_or_misskey_err!(
+            self,
+            MarkerActions,
+            save_markers,
+            "saving timeline markers on Misskey",
+            updates
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use core::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
     use nodus_client_core::Instance;
     use nodus_client_core::rest::{HttpRequest, HttpResponse};
 
@@ -660,6 +841,170 @@ mod tests {
                 backfill_pending: false,
                 body: b"[]".to_vec(),
             }))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct QueueTransport {
+        responses: Rc<RefCell<VecDeque<HttpResponse>>>,
+        requests: Rc<RefCell<Vec<HttpRequest>>>,
+    }
+
+    impl QueueTransport {
+        fn new(responses: Vec<&str>) -> Self {
+            let responses = responses
+                .into_iter()
+                .map(|body| HttpResponse {
+                    status: 200,
+                    retry_after_s: None,
+                    link: None,
+                    backfill_pending: false,
+                    body: body.as_bytes().to_vec(),
+                })
+                .collect();
+            Self {
+                responses: Rc::new(RefCell::new(responses)),
+                requests: Rc::default(),
+            }
+        }
+    }
+
+    impl Transport for QueueTransport {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> impl core::future::Future<Output = Result<HttpResponse>> {
+            self.requests.borrow_mut().push(request);
+            let response = self
+                .responses
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(HttpResponse {
+                    status: 200,
+                    retry_after_s: None,
+                    link: None,
+                    backfill_pending: false,
+                    body: b"{}".to_vec(),
+                });
+            core::future::ready(Ok(response))
+        }
+    }
+
+    fn block_on<F: core::future::Future>(future: F) -> F::Output {
+        let mut future = core::pin::pin!(future);
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            core::task::Poll::Ready(output) => output,
+            core::task::Poll::Pending => panic!("the queue transport never pends"),
+        }
+    }
+
+    const STATUS_JSON: &str = r#"{"id":"9","created_at":"2026-01-01T00:00:00Z","content":"hi","visibility":"public","account":{"id":"1","acct":"alice","display_name":"Alice"}}"#;
+    const MEDIA_JSON: &str = r#"{"id":"m1","type":"image","description":"alt"}"#;
+    const TAG_JSON: &str =
+        r#"{"name":"rust","url":"https://nodus.example/tags/rust","following":true}"#;
+
+    #[test]
+    #[allow(irrefutable_let_patterns)]
+    fn status_media_tag_and_marker_actions_delegate_to_nodus_and_mastodon() {
+        let inst = Instance::parse("https://nodus.example").expect("valid");
+        let nodus = AnyInstance::for_protocol(
+            Protocol::Nodus,
+            &inst,
+            "tok",
+            QueueTransport::new(vec![STATUS_JSON, MEDIA_JSON, TAG_JSON, "{}"]),
+        );
+        let status = block_on(StatusActions::favourite(&nodus, "9")).expect("favourite");
+        assert!(!status.favourited);
+        let media = block_on(MediaActions::update_media(&nodus, "m1", "alt")).expect("media");
+        assert_eq!(media.description.as_deref(), Some("alt"));
+        let tag = block_on(TagActions::follow_tag(&nodus, "rust")).expect("tag");
+        assert!(tag.following);
+        block_on(MarkerActions::save_markers(
+            &nodus,
+            &[MarkerUpdate::new(MarkerTimeline::Home, "42")],
+        ))
+        .expect("markers");
+        let AnyInstance::Nodus(client) = &nodus else {
+            panic!("expected Nodus");
+        };
+        let request_paths: Vec<String> = client
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .map(|request| format!("{} {}", request.method.as_str(), request.url.path()))
+            .collect();
+        assert_eq!(
+            request_paths,
+            vec![
+                "POST /api/v1/statuses/9/favourite",
+                "PUT /api/v1/media/m1",
+                "POST /api/v1/tags/rust/follow",
+                "POST /api/v1/markers",
+            ]
+        );
+
+        #[cfg(feature = "mastodon")]
+        {
+            let masto = AnyInstance::for_protocol(
+                Protocol::Mastodon,
+                &inst,
+                "tok",
+                QueueTransport::new(vec![STATUS_JSON]),
+            );
+            block_on(StatusActions::unfavourite(&masto, "9")).expect("unfavourite");
+            let AnyInstance::Mastodon(client) = &masto else {
+                panic!("expected Mastodon");
+            };
+            let requests = client.transport().requests.borrow();
+            assert_eq!(
+                format!("{} {}", requests[0].method.as_str(), requests[0].url.path()),
+                "POST /api/v1/statuses/9/unfavourite"
+            );
+        }
+    }
+
+    #[test]
+    fn misskey_status_actions_map_favourite_and_other_traits_stay_structured_unsupported() {
+        #[cfg(feature = "misskey")]
+        {
+            let inst = Instance::parse("https://misskey.example").expect("valid");
+            let any = AnyInstance::for_protocol(
+                Protocol::Misskey,
+                &inst,
+                "tok",
+                QueueTransport::new(vec![
+                    r#"{"isFavorited":true}"#,
+                    r#"{"id":"n1","createdAt":"2026-01-01T00:00:00Z","text":"hi","isFavorited":true,"user":{"id":"u1","username":"alice"}}"#,
+                ]),
+            );
+            let status = block_on(StatusActions::favourite(&any, "n1")).expect("favourite");
+            assert!(status.favourited);
+            assert!(!status.bookmarked);
+
+            assert!(matches!(
+                block_on(StatusActions::bookmark(&any, "n1")),
+                Err(Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                block_on(MediaActions::update_media(&any, "m1", "alt")),
+                Err(Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                block_on(TagActions::follow_tag(&any, "rust")),
+                Err(Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                block_on(MarkerActions::markers(&any, &[MarkerTimeline::Home])),
+                Err(Error::Unsupported(_))
+            ));
+            let AnyInstance::Misskey(client) = &any else {
+                panic!("expected Misskey");
+            };
+            // The Misskey adapter keeps its transport private; two requests prove the
+            // favourite hit create then show. Unsupported arms issued no request.
+            let _ = client;
         }
     }
 

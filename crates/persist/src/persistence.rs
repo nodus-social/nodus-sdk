@@ -70,7 +70,40 @@ pub enum CacheKey {
     },
 }
 
+/// Coarse class of a [`CacheKey`], used for per-class schema and TTL policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CacheKeyKind {
+    /// A cached timeline page.
+    Timeline,
+    /// A cached status entity blob.
+    Statuses,
+    /// A cached notifications page.
+    Notifications,
+    /// Cached account summaries.
+    Accounts,
+    /// Cached custom emoji.
+    Emoji,
+    /// Unsent compose drafts: user data that must never expire as a cache.
+    Drafts,
+    /// The offline send queue: user data that must never expire as a cache.
+    SendQueue,
+}
+
 impl CacheKey {
+    /// The class of this key for schema and TTL policy lookup.
+    #[must_use]
+    pub const fn kind(&self) -> CacheKeyKind {
+        match self {
+            Self::Timeline { .. } => CacheKeyKind::Timeline,
+            Self::Statuses { .. } => CacheKeyKind::Statuses,
+            Self::Notifications { .. } => CacheKeyKind::Notifications,
+            Self::Accounts { .. } => CacheKeyKind::Accounts,
+            Self::Emoji { .. } => CacheKeyKind::Emoji,
+            Self::Drafts { .. } => CacheKeyKind::Drafts,
+            Self::SendQueue { .. } => CacheKeyKind::SendQueue,
+        }
+    }
+
     /// A stable string form, for adapters that key by string (`IndexedDB`).
     #[must_use]
     pub fn as_str(&self) -> String {

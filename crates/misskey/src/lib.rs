@@ -19,6 +19,8 @@ mod migration;
 pub mod note_actions;
 
 use core::fmt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use nodus_client_core::model::{
     Account, Announcement, Context, Conversation, CredentialAccount, Draft, FeaturedTag, Filter,
@@ -41,6 +43,11 @@ pub struct MisskeyInstance<T: Transport> {
     base: Url,
     token: Token,
     transport: T,
+    /// Successful creates keyed by draft idempotency key, shared across clones.
+    ///
+    /// Misskey has no server-side idempotency endpoint; remembering the note a
+    /// key already created stops a retry of the same queued draft from posting twice.
+    idempotent_posts: Arc<Mutex<HashMap<String, Status>>>,
 }
 
 /// Native `reqwest` Misskey adapter.
@@ -67,6 +74,7 @@ impl<T: Transport> Clone for MisskeyInstance<T> {
             base: self.base.clone(),
             token: self.token.clone(),
             transport: self.transport.clone(),
+            idempotent_posts: Arc::clone(&self.idempotent_posts),
         }
     }
 }
@@ -79,6 +87,7 @@ impl<T: Transport> MisskeyInstance<T> {
             base: instance.base.clone(),
             token: Token::from(token.into()),
             transport,
+            idempotent_posts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -101,7 +110,16 @@ impl<T: Transport> MisskeyInstance<T> {
     ///
     /// Returns the raw response so migration calls can inspect the error code before
     /// ordinary status mapping; every other call goes through [`Self::call`].
-    async fn post(&self, path: &str, mut body: Value) -> Result<HttpResponse> {
+    async fn post(&self, path: &str, body: Value) -> Result<HttpResponse> {
+        self.post_with_headers(path, body, Vec::new()).await
+    }
+
+    async fn post_with_headers(
+        &self,
+        path: &str,
+        mut body: Value,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<HttpResponse> {
         let token = self.token.expose();
         if !token.is_empty() {
             if let Value::Object(ref mut fields) = body {
@@ -109,7 +127,18 @@ impl<T: Transport> MisskeyInstance<T> {
             }
         }
         let url = self.url(path)?;
-        let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+        let mut headers = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            (
+                nodus_protocol::CONTRACT_HEADER.to_owned(),
+                nodus_shared::CONTRACT_VERSION.to_owned(),
+            ),
+            (
+                nodus_protocol::INSTANCE_HEADER.to_owned(),
+                self.base.host_str().unwrap_or_default().to_owned(),
+            ),
+        ];
+        headers.extend(extra_headers);
         let request = HttpRequest {
             method: Method::Post,
             url,
@@ -122,6 +151,21 @@ impl<T: Transport> MisskeyInstance<T> {
     async fn call(&self, path: &str, body: Value) -> Result<Value> {
         let response = self.post(path, body).await?;
         self.finish(response)
+    }
+
+    fn idempotent_posts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Status>> {
+        self.idempotent_posts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached_idempotent_post(&self, key: &str) -> Option<Status> {
+        self.idempotent_posts().get(key).cloned()
+    }
+
+    fn remember_idempotent_post(&self, key: &str, status: &Status) {
+        self.idempotent_posts()
+            .insert(key.to_owned(), status.clone());
     }
 
     fn finish(&self, response: HttpResponse) -> Result<Value> {
@@ -800,6 +844,16 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
     }
 
     async fn post_status(&self, draft: &Draft) -> Result<Status> {
+        let idempotency_key = draft
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        if let Some(key) = idempotency_key
+            && let Some(status) = self.cached_idempotent_post(key)
+        {
+            return Ok(status);
+        }
         let mut body = json!({
             "text": draft.text,
             "cw": if draft.spoiler_text.is_empty() { Value::Null } else { json!(draft.spoiler_text) },
@@ -818,10 +872,20 @@ impl<T: Transport> nodus_client_core::InstanceApi for MisskeyInstance<T> {
                 "expiredAfter": u64::from(poll.expires_in) * 1000,
             });
         }
-        let value = self.call("/api/notes/create", body).await?;
+        let extra_headers = idempotency_key
+            .map(|key| vec![("Idempotency-Key".to_owned(), key.to_owned())])
+            .unwrap_or_default();
+        let response = self
+            .post_with_headers("/api/notes/create", body, extra_headers)
+            .await?;
+        let value = self.finish(response)?;
         let note = value.get("createdNote").cloned().unwrap_or(value);
-        convert::status(note)
-            .ok_or_else(|| Error::Decode("created note is not a status".to_owned()))
+        let status = convert::status(note)
+            .ok_or_else(|| Error::Decode("created note is not a status".to_owned()))?;
+        if let Some(key) = idempotency_key {
+            self.remember_idempotent_post(key, &status);
+        }
+        Ok(status)
     }
 
     async fn delete_status(&self, id: &str) -> Result<()> {
@@ -1018,6 +1082,22 @@ mod tests {
                     .iter()
                     .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")),
                 "a Misskey request must not carry an Authorization header"
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("X-Contract-Version"))
+                    .map(|(_, value)| value.as_str()),
+                Some(nodus_shared::CONTRACT_VERSION)
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("X-Instance-Host"))
+                    .map(|(_, value)| value.as_str()),
+                Some("misskey.example")
             );
         }
     }
@@ -1365,6 +1445,36 @@ mod tests {
             "text": "hello",
             "user": { "id": "u1", "username": "alice" }
         })
+    }
+
+    #[test]
+    fn post_status_sends_idempotency_key_and_dedups_retries() {
+        let response = json!({
+            "createdNote": sample_note("note-1")
+        });
+        let (client, requests) = instance_with(vec![ok_json(&response)]);
+        let mut draft = Draft::text("hello", Visibility::Public);
+        draft.idempotency_key = Some("idem-1".to_owned());
+
+        let first = block_on(client.post_status(&draft)).expect("first post");
+        let second = block_on(client.post_status(&draft)).expect("deduplicated retry");
+
+        assert_eq!(first.id, "note-1");
+        assert_eq!(second.id, first.id);
+        let sent = requests.borrow();
+        assert_eq!(
+            sent.len(),
+            1,
+            "a cached idempotency key must not post twice"
+        );
+        assert_eq!(
+            sent[0]
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("Idempotency-Key"))
+                .map(|(_, value)| value.as_str()),
+            Some("idem-1")
+        );
     }
 
     #[test]
