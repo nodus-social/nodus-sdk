@@ -278,6 +278,10 @@ where
     ///
     /// `fetched_at` is the source freshness stamp; an older page never replaces a newer
     /// held timeline, and an append keeps the already-drawn order and drops duplicates.
+    ///
+    /// A first-page refresh of an already-held timeline uses
+    /// [`TimelinePage::merge_head`] so scrolled history and the older-page `max_id` cursor
+    /// survive; only a cold (empty) timeline is populated by replacement.
     pub fn apply_timeline_page(
         &self,
         which: Timeline,
@@ -294,14 +298,34 @@ where
             gaps: Vec::new(),
             fetched_at: Some(fetched_at),
         };
+        let held_nonempty = self.state.timelines.with(|timelines| {
+            timelines
+                .get(&(which.clone(), tag.clone()))
+                .is_some_and(|held| !held.status_ids.is_empty())
+        });
         self.state.batch(|| {
             self.apply_statuses_inner(statuses, Freshness::Live, Some(fetched_at));
-            self.dispatch(Command::TimelineLoaded {
-                which,
-                tag,
-                page: page.clone(),
-                append,
-            });
+            if append {
+                self.dispatch(Command::TimelineLoaded {
+                    which,
+                    tag,
+                    page: page.clone(),
+                    append: true,
+                });
+            } else if held_nonempty {
+                self.dispatch(Command::TimelineHeadMerged {
+                    which,
+                    tag,
+                    page: page.clone(),
+                });
+            } else {
+                self.dispatch(Command::TimelineLoaded {
+                    which,
+                    tag,
+                    page: page.clone(),
+                    append: false,
+                });
+            }
         });
         page
     }
@@ -436,6 +460,13 @@ where
         self.state.timelines.update(|timelines| {
             let key = (which, tag);
             if let Some(held) = timelines.get_mut(&key) {
+                let older_source = held
+                    .fetched_at
+                    .zip(page.fetched_at)
+                    .is_some_and(|(held_at, incoming_at)| incoming_at < held_at);
+                if older_source {
+                    return;
+                }
                 created = held.merge_head(page);
             } else {
                 timelines.insert(key, page);
@@ -1246,23 +1277,17 @@ where
             .map_err(SdkError::Persistence)
     }
 
-    /// Loads one page of a timeline and applies it.
-    ///
-    /// `cursor` is the previous page's [`TimelinePage::next_cursor`]; `None` loads
-    /// the newest page.
-    pub async fn load_timeline(
+    async fn fetch_timeline_page_raw(
         &self,
-        request: TimelineRequest<'_>,
+        request: &TimelineRequest<'_>,
         cursor: Option<&str>,
         limit: u16,
-    ) -> Result<TimelinePage, SdkError<<I as InstanceApi>::Error>> {
+    ) -> Result<(Vec<Status>, TimelinePage), SdkError<<I as InstanceApi>::Error>> {
         let params = cursor.map_or_else(
             || PageParams::first(limit),
             |cursor| PageParams::after(cursor, limit),
         );
-
-        let epoch = self.session_epoch.get();
-        let page = match &request {
+        let page = match request {
             TimelineRequest::Tag(tag) => self.instance.tag_timeline(tag, params).await,
             TimelineRequest::Account(id) => {
                 self.instance
@@ -1277,27 +1302,45 @@ where
             }
         }
         .map_err(SdkError::Instance)?;
-
         let fetched_at = self.clock.now_unix_millis();
         let timeline_page = TimelinePage {
             status_ids: page.items.iter().map(|status| status.id.clone()).collect(),
-            max_id: page.next_max_id.clone(),
+            max_id: page.next_max_id,
             gaps: Vec::new(),
             fetched_at: Some(fetched_at),
         };
-        if self.session_epoch.get() != epoch {
-            return Ok(timeline_page);
-        }
+        Ok((page.items, timeline_page))
+    }
 
+    /// Loads one page of a timeline and applies it.
+    ///
+    /// `cursor` is the previous page's [`TimelinePage::next_cursor`]; `None` loads
+    /// the newest page.
+    pub async fn load_timeline(
+        &self,
+        request: TimelineRequest<'_>,
+        cursor: Option<&str>,
+        limit: u16,
+    ) -> Result<TimelinePage, SdkError<<I as InstanceApi>::Error>> {
+        let epoch = self.session_epoch.get();
+        let (statuses, page) = self
+            .fetch_timeline_page_raw(&request, cursor, limit)
+            .await?;
+        if self.session_epoch.get() != epoch {
+            return Ok(page);
+        }
+        let fetched_at = page
+            .fetched_at
+            .unwrap_or_else(|| self.clock.now_unix_millis());
         let (which, tag) = request.key();
         // A cursor means "older than what I hold", so it extends the page; no cursor means
-        // "the newest", so it replaces. The unified pipeline upserts entities and page in
-        // one batch so subscribers fire once per handle.
+        // "the newest", so the unified pipeline upserts entities and merges the head while
+        // preserving any deeper history and cursor the reader already paged to.
         Ok(self.apply_timeline_page(
             which,
             tag,
-            page.items,
-            page.next_max_id,
+            statuses,
+            page.max_id.clone(),
             fetched_at,
             cursor.is_some(),
         ))
@@ -1706,13 +1749,13 @@ where
     /// `ttl_ms` is how long a page is trusted. `Ok(None)` means "nothing to do": the
     /// caller renders [`read_timeline`](Self::read_timeline) immediately, so a
     /// navigation paints from state and never waits on the network.
-    pub async fn ensure_timeline(
+    async fn ensure_timeline_fetched(
         &self,
-        request: TimelineRequest<'_>,
+        request: &TimelineRequest<'_>,
         cursor: Option<&str>,
         limit: u16,
         ttl_ms: i64,
-    ) -> Result<Option<TimelinePage>, SdkError<I::Error>> {
+    ) -> Result<Option<(Vec<Status>, TimelinePage)>, SdkError<I::Error>> {
         struct TimelineFlightGuard<'a> {
             set: &'a RefCell<HashSet<(TimelineKey, Option<String>)>>,
             key: (TimelineKey, Option<String>),
@@ -1724,7 +1767,7 @@ where
         }
         if cursor.is_none() {
             let fresh = self
-                .timeline_fetched_at(&request)
+                .timeline_fetched_at(request)
                 .is_some_and(|at| self.clock.now_unix_millis().saturating_sub(at) < ttl_ms);
             let status_ids = self.state.timelines.with(|timelines| {
                 timelines
@@ -1755,10 +1798,55 @@ where
             key: flight_key,
         };
         let epoch = self.session_epoch.get();
-        let page = self.load_timeline(request, cursor, limit).await?;
+        let (statuses, mut page) = self.fetch_timeline_page_raw(request, cursor, limit).await?;
         if self.session_epoch.get() != epoch {
             return Ok(None);
         }
+        let statuses = self.filter_blocked_statuses(statuses);
+        page.status_ids = statuses.iter().map(|status| status.id.clone()).collect();
+        Ok(Some((statuses, page)))
+    }
+
+    /// Fetches a timeline page only if stale without applying it to state.
+    ///
+    /// The caller decides when the fetched rows, head merge, preload cache or scroll
+    /// buffer become visible; request deduplication still lives here.
+    pub async fn ensure_timeline_deferred(
+        &self,
+        request: TimelineRequest<'_>,
+        cursor: Option<&str>,
+        limit: u16,
+        ttl_ms: i64,
+    ) -> Result<Option<(Vec<Status>, TimelinePage)>, SdkError<I::Error>> {
+        self.ensure_timeline_fetched(&request, cursor, limit, ttl_ms)
+            .await
+    }
+
+    pub async fn ensure_timeline(
+        &self,
+        request: TimelineRequest<'_>,
+        cursor: Option<&str>,
+        limit: u16,
+        ttl_ms: i64,
+    ) -> Result<Option<TimelinePage>, SdkError<I::Error>> {
+        let fetched = self
+            .ensure_timeline_fetched(&request, cursor, limit, ttl_ms)
+            .await?;
+        let Some((statuses, page)) = fetched else {
+            return Ok(None);
+        };
+        let fetched_at = page
+            .fetched_at
+            .unwrap_or_else(|| self.clock.now_unix_millis());
+        let (which, tag) = request.key();
+        let _ = self.apply_timeline_page(
+            which,
+            tag,
+            statuses,
+            page.max_id.clone(),
+            fetched_at,
+            cursor.is_some(),
+        );
         Ok(Some(page))
     }
 

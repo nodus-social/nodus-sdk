@@ -373,6 +373,33 @@ mod tests {
         assert!(gap.is_none(), "overlapping head stitches without a gap");
         assert_eq!(held.status_ids, vec!["1", "2", "3"]);
         assert_eq!(held.fetched_at, Some(200));
+        assert_eq!(
+            held.max_id.as_deref(),
+            Some("3"),
+            "a head refresh keeps the deeper older-page cursor"
+        );
+    }
+
+    #[test]
+    fn timeline_merge_head_records_a_gap_when_disjoint_and_keeps_the_held_cursor() {
+        let mut held = page(&["2", "1"], Some("1"), Some(100));
+        let gap = held.merge_head(page(&["10", "9"], Some("9"), Some(200)));
+        let gap = gap.expect("disjoint head records the missing window");
+        assert_eq!(gap.max_id, "9");
+        assert_eq!(held.gaps.len(), 1);
+        assert_eq!(held.status_ids, vec!["10", "9", "2", "1"]);
+        assert_eq!(held.max_id.as_deref(), Some("1"));
+        assert_eq!(held.fetched_at, Some(200));
+    }
+
+    #[test]
+    fn timeline_merge_head_with_empty_ids_only_stamps_freshness() {
+        let mut held = page(&["2", "1"], Some("1"), Some(100));
+        let gap = held.merge_head(page(&[], None, Some(200)));
+        assert!(gap.is_none());
+        assert_eq!(held.status_ids, vec!["2", "1"]);
+        assert_eq!(held.max_id.as_deref(), Some("1"));
+        assert_eq!(held.fetched_at, Some(200));
     }
 
     #[test]

@@ -440,6 +440,64 @@ fn an_older_page_is_appended_not_substituted() {
     assert_eq!(ids, vec!["1".to_owned(), "2".to_owned(), "3".to_owned()]);
 }
 
+/// A first-page refresh merges new rows above scrolled history and never rewinds the
+/// older-page cursor back to what page one returned.
+#[test]
+fn a_first_page_refresh_merges_head_and_preserves_the_deeper_cursor() {
+    let instance = Pages::of(vec![vec!["1", "2"], vec!["3"], vec!["9", "1"]]);
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+
+    let request = TimelineRequest::Home;
+    block_on(sdk.load_timeline(request.clone(), None, 20)).expect("newest page");
+    block_on(sdk.load_timeline(request.clone(), Some("2"), 20)).expect("older page");
+    assert_eq!(
+        sdk.read_timeline(&request).1.as_deref(),
+        Some("3"),
+        "the older page moved the cursor deeper"
+    );
+
+    block_on(sdk.load_timeline(request.clone(), None, 20)).expect("head refresh");
+    let (statuses, cursor) = sdk.read_timeline(&request);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["9", "1", "2", "3"],
+        "new head rows merge above held history, deduping the overlap"
+    );
+    assert_eq!(
+        cursor.as_deref(),
+        Some("3"),
+        "the max_id cursor stays on the deepest paged row"
+    );
+}
+
+/// Deferred fetches share request deduplication but leave state for the bridge to apply
+/// (used for working one page ahead and for buffered new-post heads).
+#[test]
+fn ensure_timeline_deferred_fetches_without_mutating_the_timeline() {
+    let instance = Pages::of(vec![vec!["1", "2"]]);
+    let sdk = Sdk::new(instance, MemoryPersistence::new(), FixedClock::at(1_000));
+
+    let fetched = block_on(sdk.ensure_timeline_deferred(TimelineRequest::Home, None, 20, 60_000))
+        .expect("fetch succeeds")
+        .expect("a page arrives");
+    assert_eq!(
+        fetched
+            .0
+            .iter()
+            .map(|status| status.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1", "2"]
+    );
+    assert_eq!(fetched.1.max_id.as_deref(), Some("2"));
+    assert!(
+        sdk.read_timeline(&TimelineRequest::Home).0.is_empty(),
+        "the deferred fetch leaves visibility to the caller"
+    );
+}
+
 /// An `update` frame makes its status readable without any request.
 #[test]
 fn an_update_event_lands_in_the_entity_store() {
@@ -2900,7 +2958,11 @@ fn an_older_timestamped_source_does_not_overwrite_newer_entities_or_pages() {
     assert_eq!(held.account.avatar, "https://remote.test/media/fresh.png");
     let (statuses, cursor) = sdk.read_timeline(&TimelineRequest::Home);
     assert_eq!(statuses.len(), 1);
-    assert_eq!(cursor.as_deref(), Some("c-fresh"));
+    assert_eq!(
+        cursor.as_deref(),
+        Some("c-fresh"),
+        "a head refresh preserves the held older-page cursor"
+    );
 
     sdk.apply_statuses(vec![rich_status(
         "s1",
@@ -2925,7 +2987,8 @@ fn an_older_timestamped_source_does_not_overwrite_newer_entities_or_pages() {
     assert_eq!(updated.content, "<p>newest</p>");
     assert_eq!(
         sdk.read_timeline(&TimelineRequest::Home).1.as_deref(),
-        Some("c-newest")
+        Some("c-fresh"),
+        "merging a newer head keeps the cursor the deeper history ended on"
     );
 }
 
