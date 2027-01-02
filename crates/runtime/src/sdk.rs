@@ -1397,6 +1397,31 @@ where
         Ok(true)
     }
 
+    fn should_prepend_home(&self, status: &nodus_client_core::model::Status) -> bool {
+        self.state.timelines.with(|timelines| {
+            let Some(held) = timelines.get(&(Timeline::Home, None)) else {
+                return false;
+            };
+            if held.status_ids.iter().any(|id| id == &status.id) {
+                return false;
+            }
+            let head_key = held.status_ids.first().and_then(|head_id| {
+                self.state.statuses.with(|statuses| {
+                    statuses
+                        .get(head_id)
+                        .map(|held| (held.created_at.clone(), held.id.clone()))
+                })
+            });
+            match head_key {
+                Some((created_at, id)) => {
+                    (status.created_at.as_str(), status.id.as_str())
+                        > (created_at.as_str(), id.as_str())
+                }
+                None => true,
+            }
+        })
+    }
+
     /// Applies one streaming event to state.
     ///
     /// The reducer lives here, not in the socket transport, because state is the only
@@ -1429,11 +1454,10 @@ where
                         self.dispatch(Command::SendQueueUpdated(updated));
                     }
                     if is_update {
-                        let has_home = self
-                            .state
-                            .timelines
-                            .with(|t| t.contains_key(&(Timeline::Home, None)));
-                        if has_home {
+                        // Only a genuinely newer new post joins the head; edits and
+                        // background repairs of old posts never reorder the feed.
+                        let should_prepend = self.should_prepend_home(&status_val);
+                        if should_prepend {
                             self.dispatch(Command::TimelineLivePrepended {
                                 which: Timeline::Home,
                                 tag: None,
