@@ -672,19 +672,33 @@ impl ProfilePostsView {
         }
     }
 
-    /// Formats the loaded/total label using the account's actual `statuses_count`.
+    /// Loaded posts and boosts, counted separately for the profile overview.
+    #[must_use]
+    pub fn post_boost_counts(&self) -> (usize, usize) {
+        let boosts = self
+            .items
+            .iter()
+            .filter(|status| status.reblog.is_some())
+            .count();
+        (self.loaded.saturating_sub(boosts), boosts)
+    }
+
+    /// Formats the loaded/total label using the account's actual `statuses_count`,
+    /// counting loaded posts and boosts separately.
     #[must_use]
     pub fn count_label(&self) -> String {
         let loaded = self.loaded;
+        let (posts, boosts) = self.post_boost_counts();
+        let split = format!("{posts} posts · {boosts} boosts");
         if self.filtered {
             match self.total.filter(|total| *total > 0) {
-                Some(total) => format!("{loaded} shown · {total} total"),
-                None => format!("{loaded} shown"),
+                Some(total) => format!("{loaded} shown ({split}) · {total} total"),
+                None => format!("{loaded} shown ({split})"),
             }
         } else {
             match self.total.filter(|total| *total > 0) {
-                Some(total) => format!("{loaded} of {} loaded", total.max(loaded as u64)),
-                None => format!("{loaded} loaded"),
+                Some(total) => format!("{split} · {loaded} of {} loaded", total.max(loaded as u64)),
+                None => format!("{split} · {loaded} loaded"),
             }
         }
     }
@@ -865,7 +879,10 @@ mod tests {
             ProfilePostQuery::default(),
             true,
         );
-        assert_eq!(view.count_label(), "20 of 3000 loaded");
+        assert_eq!(
+            view.count_label(),
+            "20 posts · 0 boosts · 20 of 3000 loaded"
+        );
 
         let filtered = ProfilePostsView::project(
             items.into_iter().take(12).collect(),
@@ -878,7 +895,10 @@ mod tests {
             },
             true,
         );
-        assert_eq!(filtered.count_label(), "12 shown · 3000 total");
+        assert_eq!(
+            filtered.count_label(),
+            "12 shown (12 posts · 0 boosts) · 3000 total"
+        );
 
         let clamped = ProfilePostsView::project(
             (0..25)
@@ -889,7 +909,10 @@ mod tests {
             ProfilePostQuery::default(),
             true,
         );
-        assert_eq!(clamped.count_label(), "25 of 25 loaded");
+        assert_eq!(
+            clamped.count_label(),
+            "25 posts · 0 boosts · 25 of 25 loaded"
+        );
     }
 
     #[test]
