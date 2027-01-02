@@ -1412,10 +1412,12 @@ where
                         .map(|held| (held.created_at.clone(), held.id.clone()))
                 })
             });
+            let key = |id: &str, created_at: &str| {
+                (created_millis(created_at).unwrap_or(0), id.to_owned())
+            };
             match head_key {
                 Some((created_at, id)) => {
-                    (status.created_at.as_str(), status.id.as_str())
-                        > (created_at.as_str(), id.as_str())
+                    key(&status.id, &status.created_at) > key(&id, &created_at)
                 }
                 None => true,
             }
@@ -2497,4 +2499,52 @@ where
     async fn search(&self, query: &str, resolve: bool) -> Result<SearchResults, Self::Error> {
         InstanceApi::search(&self.instance, query, resolve).await
     }
+}
+
+/// Milliseconds since the Unix epoch for an RFC 3339 timestamp, or `0` when unreadable.
+fn created_millis(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<i64> { raw.get(from..to)?.parse().ok() };
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let mut millis = (days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000;
+    let mut index = 19usize;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let mut fraction = 0i64;
+        for pos in 0..3 {
+            let digit = bytes
+                .get(start + pos)
+                .map_or(0, |byte| i64::from(byte - b'0'));
+            fraction = fraction * 10 + digit;
+        }
+        millis += fraction;
+    }
+    if matches!(bytes.get(index), Some(b'+' | b'-')) {
+        let sign = if bytes[index] == b'-' { 1 } else { -1 };
+        let rest = raw.get(index + 1..)?;
+        let (hours, minutes) = rest.split_once(':')?;
+        let hours: i64 = hours.get(..2)?.parse().ok()?;
+        let minutes: i64 = minutes.get(..2)?.parse().ok()?;
+        millis += sign * (hours * 60 + minutes) * 60_000;
+    }
+    Some(millis)
 }
